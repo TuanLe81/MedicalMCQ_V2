@@ -58,7 +58,7 @@ export interface SavedQuizProgress {
 export default function QuizPage() {
   const params = useParams();
   const router = useRouter();
-  const { user, recordQuizSubmission, getUserDecks } = useAuth();
+  const { user, recordQuizSubmission, getUserDecks, syncCloudData } = useAuth();
 
   const [deckTitle, setDeckTitle] = useState("Bộ Đề Luyện Trắc Nghiệm Y Khoa");
   const [currentDeck, setCurrentDeck] = useState<Deck | null>(null);
@@ -94,39 +94,81 @@ export default function QuizPage() {
     return `medlearn_quiz_paused_${userId || "guest"}_${deckId}`;
   };
 
-  // Load user-scoped deck logic
+  // Load user-scoped deck logic with fallback matching & live cloud sync recovery
   useEffect(() => {
-    try {
-      const userDecks = getUserDecks("MCQ");
-      const matched = userDecks.find((d) => d.id === params?.deckId);
+    let isMounted = true;
+    const targetId = String(params?.deckId || "");
+    const baseId = targetId.replace(/^shared_deck_/, "");
 
+    const findMatchingDeck = () => {
+      const allDecks = getUserDecks();
+      return allDecks.find(
+        (d) =>
+          d.id === targetId ||
+          d.id === `shared_deck_${baseId}` ||
+          d.id === baseId ||
+          d.originalDeckId === baseId
+      );
+    };
+
+    const loadDeck = async () => {
+      try {
+        let matched = findMatchingDeck();
+
+        if (!matched && user && !user.isDemo && targetId && targetId !== "deck_cardio_01") {
+          setIsLoadingDeck(true);
+          await syncCloudData();
+          matched = findMatchingDeck();
+        }
+
+        if (!isMounted) return;
+
+        if (matched && matched.questions && matched.questions.length > 0) {
+          setCurrentDeck(matched);
+          setDeckTitle(matched.title);
+          setQuestions((prev) => (prev.length === 0 ? matched!.questions! : prev));
+        } else if (user?.isDemo || targetId === "deck_cardio_01") {
+          const demoDeck: Deck = {
+            id: "deck_cardio_01",
+            title: "Bộ Đề MCQ Mẫu: Suy Tim & Bệnh Mạch Vành (Demo)",
+            type: "MCQ",
+            specialty: "Nội Tim Mạch",
+            description: "Bộ câu hỏi trắc nghiệm tim mạch mẫu",
+            itemCount: MOCK_MCQ_QUESTIONS.length,
+            questions: MOCK_MCQ_QUESTIONS,
+            createdAt: "2026-08-01",
+            updatedAt: "2026-08-01",
+          };
+          setCurrentDeck(demoDeck);
+          setDeckTitle(demoDeck.title);
+          setQuestions(MOCK_MCQ_QUESTIONS);
+        } else {
+          setQuestions([]);
+        }
+      } catch (e) {
+        if (isMounted) setQuestions([]);
+      } finally {
+        if (isMounted) setIsLoadingDeck(false);
+      }
+    };
+
+    loadDeck();
+
+    const handleSync = () => {
+      const matched = findMatchingDeck();
       if (matched && matched.questions && matched.questions.length > 0) {
         setCurrentDeck(matched);
         setDeckTitle(matched.title);
-        setQuestions(matched.questions);
-      } else if (user?.isDemo || params?.deckId === "deck_cardio_01") {
-        const demoDeck: Deck = {
-          id: "deck_cardio_01",
-          title: "Bộ Đề MCQ Mẫu: Suy Tim & Bệnh Mạch Vành (Demo)",
-          type: "MCQ",
-          specialty: "Nội Tim Mạch",
-          description: "Bộ câu hỏi trắc nghiệm tim mạch mẫu",
-          itemCount: MOCK_MCQ_QUESTIONS.length,
-          questions: MOCK_MCQ_QUESTIONS,
-          createdAt: "2026-08-01",
-          updatedAt: "2026-08-01",
-        };
-        setCurrentDeck(demoDeck);
-        setDeckTitle(demoDeck.title);
-        setQuestions(MOCK_MCQ_QUESTIONS);
-      } else {
-        setQuestions([]);
+        setQuestions((prev) => (prev.length === 0 ? matched.questions! : prev));
+        setIsLoadingDeck(false);
       }
-    } catch (e) {
-      setQuestions([]);
-    } finally {
-      setIsLoadingDeck(false);
-    }
+    };
+
+    window.addEventListener("medlearn_data_synced", handleSync);
+    return () => {
+      isMounted = false;
+      window.removeEventListener("medlearn_data_synced", handleSync);
+    };
   }, [params?.deckId, user]);
 
   // Check if user has a previously paused quiz session for this deck

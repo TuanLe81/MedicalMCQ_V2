@@ -1,102 +1,48 @@
 import { NextResponse } from "next/server";
-import { getGistData, updateGistFiles } from "@/lib/cloud-sync";
+import {
+  getGistData,
+  updateGistFiles,
+  withGistLock,
+  resolveUserCandidateIds,
+  mergeDeckLists,
+  mergeFolderLists,
+  reconcileUserFoldersAndDecks,
+  hydrateAndDeliverShareRequest,
+  stripHeavyFromFolderTree,
+} from "@/lib/cloud-sync";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
-// Known user ID aliases mapped to their primary canonical accounts
-const USER_ALIASES: Record<string, string[]> = {
-  // Account BS. Lê Anh Tuấn (leanhtuan812006@gmail.com / leanhtuan)
-  "leanhtuan812006@gmail.com": [
-    "user_tuan_le_primary",
-    "user_1787990889812",
-    "user_1788359970116",
-    "user_1788455279250",
-  ],
-  "user_tuan_le_primary": [
-    "user_tuan_le_primary",
-    "user_1787990889812",
-    "user_1788359970116",
-    "user_1788455279250",
-  ],
-};
-
-function mergeDeckLists(existingDecks: any[] = [], incomingDecks: any[] = []): any[] {
-  const map = new Map<string, any>();
-  for (const d of existingDecks) {
-    if (d && d.id) map.set(d.id, d);
-  }
-  for (const d of incomingDecks) {
-    if (!d || !d.id) continue;
-    if (map.has(d.id)) {
-      const existing = map.get(d.id);
-      const existingCount = (existing.questions?.length || 0) + (existing.flashcards?.length || 0);
-      const incomingCount = (d.questions?.length || 0) + (d.flashcards?.length || 0);
-      if (incomingCount >= existingCount) {
-        map.set(d.id, { ...existing, ...d });
-      } else {
-        map.set(d.id, { ...d, ...existing });
-      }
-    } else {
-      map.set(d.id, d);
-    }
-  }
-  return Array.from(map.values());
-}
-
-function mergeFolderLists(existingFolders: any[] = [], incomingFolders: any[] = []): any[] {
-  const map = new Map<string, any>();
-  for (const f of existingFolders) {
-    if (f && f.id) map.set(f.id, f);
-  }
-  for (const f of incomingFolders) {
-    if (!f || !f.id) continue;
-    if (map.has(f.id)) {
-      const existing = map.get(f.id);
-      const mergedDecks = mergeDeckLists(existing.decks || [], f.decks || []);
-      const mergedChildren = mergeFolderLists(existing.children || [], f.children || []);
-      map.set(f.id, {
-        ...existing,
-        ...f,
-        decks: mergedDecks,
-        children: mergedChildren,
-      });
-    } else {
-      map.set(f.id, f);
-    }
-  }
-  return Array.from(map.values());
-}
-
-// GET user-specific folders & custom decks with non-destructive Deep Merge & Alias Consolidation
+// GET user-specific folders & custom decks with non-destructive Deep Merge, Alias Consolidation & Share Reconciliation
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
     const userId = searchParams.get("userId");
     const email = searchParams.get("email")?.toLowerCase().trim();
+    const username = searchParams.get("username")?.toLowerCase().trim();
 
-    if (!userId && !email) {
+    if (!userId && !email && !username) {
       return NextResponse.json(
-        { success: false, error: "userId or email parameter is required" },
+        { success: false, error: "userId, email or username parameter is required" },
         { status: 400 }
       );
     }
 
-    const { folders, decks } = await getGistData();
+    const { users, folders, decks, shareRequests } = await getGistData();
 
-    // Determine all candidate IDs for this user
-    const candidateIds = new Set<string>();
-    if (userId) candidateIds.add(userId);
-    if (email && USER_ALIASES[email]) {
-      USER_ALIASES[email].forEach((id) => candidateIds.add(id));
-    }
-    if (userId && USER_ALIASES[userId]) {
-      USER_ALIASES[userId].forEach((id) => candidateIds.add(id));
-    }
+    // Resolve all candidate IDs for this user across historical aliases and email/username matches
+    const candidateIds = resolveUserCandidateIds(users, userId, email, username);
+    const primaryId = userId || candidateIds[0];
+
+    // Also identify user's email & username from `users` for matching incoming shareRequests
+    const matchedUserObj = users.find((u: any) => u && candidateIds.includes(u.id));
+    const effectiveEmail = email || matchedUserObj?.email?.toLowerCase().trim();
+    const effectiveUsername = username || matchedUserObj?.username?.toLowerCase().trim();
 
     let consolidatedFolders: any[] = [];
     let consolidatedDecks: any[] = [];
 
-    // Deep merge from all candidate IDs
     for (const cid of candidateIds) {
       if (folders[cid] && Array.isArray(folders[cid])) {
         consolidatedFolders = mergeFolderLists(consolidatedFolders, folders[cid]);
@@ -106,35 +52,71 @@ export async function GET(req: Request) {
       }
     }
 
-    // Also extract any decks embedded inside folders into consolidatedDecks
-    const extractDecksFromFolders = (nodes: any[]): any[] => {
-      let res: any[] = [];
-      for (const n of nodes) {
-        if (n.decks && Array.isArray(n.decks)) res.push(...n.decks);
-        if (n.children && Array.isArray(n.children)) res.push(...extractDecksFromFolders(n.children));
+    // Reconcile any PENDING or ACCEPTED shareRequests addressed to this user
+    // so that shared folders/decks are 100% guaranteed to appear at the destination with full content
+    const tempFoldersMap: Record<string, any[]> = { ...folders, [primaryId]: consolidatedFolders };
+    const tempDecksMap: Record<string, any[]> = { ...decks, [primaryId]: consolidatedDecks };
+
+    let shareDeliveredCount = 0;
+    if (Array.isArray(shareRequests) && primaryId) {
+      for (const sr of shareRequests) {
+        if (!sr || sr.status === "REJECTED") continue;
+        const srEmail = sr.recipientEmail?.toLowerCase().trim();
+        const srUser = sr.recipientUsername?.toLowerCase().trim()?.replace(/^@/, "");
+        const srIdent = sr.recipientIdentity?.toLowerCase().trim()?.replace(/^@/, "");
+        const srTarget = sr.targetUsernameOrEmail?.toLowerCase().trim()?.replace(/^@/, "");
+
+        const isRecipient =
+          (sr.recipientId && candidateIds.includes(sr.recipientId)) ||
+          (effectiveEmail &&
+            (srEmail === effectiveEmail || srIdent === effectiveEmail || srTarget === effectiveEmail)) ||
+          (effectiveUsername &&
+            (srUser === effectiveUsername || srIdent === effectiveUsername || srTarget === effectiveUsername));
+
+        if (isRecipient) {
+          const res = hydrateAndDeliverShareRequest(
+            { ...sr, recipientId: primaryId },
+            users,
+            tempFoldersMap,
+            tempDecksMap
+          );
+          if (res.delivered) {
+            shareDeliveredCount++;
+          }
+        }
       }
-      return res;
-    };
-    const decksInsideFolders = extractDecksFromFolders(consolidatedFolders);
-    consolidatedDecks = mergeDeckLists(consolidatedDecks, decksInsideFolders);
+    }
 
-    // If consolidated data was found from aliases, write back under primary userId asynchronously
-    if (userId && candidateIds.size > 1) {
-      const needsUpdate =
-        (!folders[userId] || folders[userId].length < consolidatedFolders.length) ||
-        (!decks[userId] || decks[userId].length < consolidatedDecks.length);
+    const reconciled = reconcileUserFoldersAndDecks(
+      tempFoldersMap[primaryId] || consolidatedFolders,
+      tempDecksMap[primaryId] || consolidatedDecks
+    );
 
-      if (needsUpdate) {
-        folders[userId] = consolidatedFolders;
-        decks[userId] = consolidatedDecks;
-        updateGistFiles({ folders, decks }).catch(() => {});
+    // Asynchronously persist consolidated state back to primaryId ONLY if new folders or decks were actually added
+    if (primaryId) {
+      const existingFolderIds = new Set(
+        (Array.isArray(folders[primaryId]) ? folders[primaryId] : []).map((f: any) => f?.id).filter(Boolean)
+      );
+      const existingDeckIds = new Set(
+        (Array.isArray(decks[primaryId]) ? decks[primaryId] : []).map((d: any) => d?.id).filter(Boolean)
+      );
+      const hasNewFolder = reconciled.folders.some((f: any) => f?.id && !existingFolderIds.has(f.id));
+      const hasNewDeck = reconciled.decks.some((d: any) => d?.id && !existingDeckIds.has(d.id));
+
+      if (hasNewFolder || hasNewDeck) {
+        withGistLock(async () => {
+          const fresh = await getGistData({ forceFresh: true });
+          fresh.folders[primaryId] = mergeFolderLists(fresh.folders[primaryId] || [], reconciled.folders);
+          fresh.decks[primaryId] = mergeDeckLists(fresh.decks[primaryId] || [], reconciled.decks);
+          await updateGistFiles({ folders: fresh.folders, decks: fresh.decks });
+        }).catch(() => {});
       }
     }
 
     return NextResponse.json({
       success: true,
-      folders: consolidatedFolders,
-      decks: consolidatedDecks,
+      folders: stripHeavyFromFolderTree(reconciled.folders),
+      decks: reconciled.decks,
     });
   } catch (err: any) {
     return NextResponse.json(
@@ -144,11 +126,11 @@ export async function GET(req: Request) {
   }
 }
 
-// POST: Save user folders and/or custom decks with Non-Destructive Deep Merge
+// POST: Save user folders and/or custom decks with Serialized Lock & Non-Destructive Deep Merge
 export async function POST(req: Request) {
   try {
     const body = await req.json();
-    const { userId, email, folders: incomingFolders, decks: incomingDecks, isFullReplace } = body;
+    const { userId, email, username, folders: incomingFolders, decks: incomingDecks, isFullReplace } = body;
 
     if (!userId) {
       return NextResponse.json(
@@ -157,72 +139,67 @@ export async function POST(req: Request) {
       );
     }
 
-    const { folders, decks } = await getGistData();
-    const updates: {
-      folders?: Record<string, any[]>;
-      decks?: Record<string, any[]>;
-    } = {};
+    return await withGistLock(async () => {
+      const { users, folders, decks } = await getGistData({ forceFresh: true });
 
-    // Also gather any aliases
-    const candidateIds = new Set<string>([userId]);
-    const cleanEmail = email?.toLowerCase().trim();
-    if (cleanEmail && USER_ALIASES[cleanEmail]) {
-      USER_ALIASES[cleanEmail].forEach((id) => candidateIds.add(id));
-    }
-    if (USER_ALIASES[userId]) {
-      USER_ALIASES[userId].forEach((id) => candidateIds.add(id));
-    }
+      const candidateIds = resolveUserCandidateIds(users, userId, email, username);
 
-    if (incomingFolders !== undefined && Array.isArray(incomingFolders)) {
-      if (isFullReplace) {
-        folders[userId] = incomingFolders;
-      } else {
-        // Safe deep merge with existing folders across all aliases
-        let baseFolders: any[] = folders[userId] || [];
-        for (const cid of candidateIds) {
-          if (cid !== userId && folders[cid]) {
-            baseFolders = mergeFolderLists(baseFolders, folders[cid]);
+      let nextFolders: any[] = folders[userId] || [];
+      let nextDecks: any[] = decks[userId] || [];
+
+      if (incomingFolders !== undefined && Array.isArray(incomingFolders)) {
+        if (isFullReplace) {
+          nextFolders = incomingFolders;
+        } else {
+          let baseFolders: any[] = folders[userId] || [];
+          for (const cid of candidateIds) {
+            if (cid !== userId && folders[cid]) {
+              baseFolders = mergeFolderLists(baseFolders, folders[cid]);
+            }
           }
+          nextFolders = mergeFolderLists(baseFolders, incomingFolders);
         }
-        folders[userId] = mergeFolderLists(baseFolders, incomingFolders);
       }
-      updates.folders = folders;
-    }
 
-    if (incomingDecks !== undefined && Array.isArray(incomingDecks)) {
-      if (isFullReplace) {
-        decks[userId] = incomingDecks;
-      } else {
-        // Safe deep merge with existing decks across all aliases
-        let baseDecks: any[] = decks[userId] || [];
-        for (const cid of candidateIds) {
-          if (cid !== userId && decks[cid]) {
-            baseDecks = mergeDeckLists(baseDecks, decks[cid]);
+      if (incomingDecks !== undefined && Array.isArray(incomingDecks)) {
+        if (isFullReplace) {
+          nextDecks = incomingDecks;
+        } else {
+          let baseDecks: any[] = decks[userId] || [];
+          for (const cid of candidateIds) {
+            if (cid !== userId && decks[cid]) {
+              baseDecks = mergeDeckLists(baseDecks, decks[cid]);
+            }
           }
+          nextDecks = mergeDeckLists(baseDecks, incomingDecks);
         }
-        decks[userId] = mergeDeckLists(baseDecks, incomingDecks);
       }
-      updates.decks = decks;
-    }
 
-    const ok = await updateGistFiles(updates);
+      const reconciled = isFullReplace
+        ? { folders: nextFolders, decks: nextDecks }
+        : reconcileUserFoldersAndDecks(nextFolders, nextDecks);
 
-    if (!ok) {
-      return NextResponse.json(
-        { success: false, error: "Failed to persist user data to cloud" },
-        { status: 500 }
-      );
-    }
+      folders[userId] = reconciled.folders;
+      decks[userId] = reconciled.decks;
 
-    return NextResponse.json({
-      success: true,
-      message: "User data successfully synced to cloud with non-destructive merge",
-      folders: folders[userId] || [],
-      decks: decks[userId] || [],
+      const ok = await updateGistFiles({ folders, decks });
+      if (!ok) {
+        return NextResponse.json(
+          { success: false, error: "Failed to persist user data to cloud storage" },
+          { status: 500 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        message: "User data successfully synced to cloud with non-destructive merge",
+        folders: stripHeavyFromFolderTree(reconciled.folders),
+        decks: reconciled.decks,
+      });
     });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err.message || "Failed to sync user data" },
+      { success: false, error: err.message || "Failed to update user data" },
       { status: 500 }
     );
   }

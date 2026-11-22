@@ -8,6 +8,9 @@ export interface DeckWithFolder extends Deck {
   folderName?: string;
   folderId?: string;
   folderColor?: string;
+  originalDeckId?: string;
+  isShared?: boolean;
+  sharedBy?: string;
 }
 
 interface AuthContextType {
@@ -99,18 +102,100 @@ const defaultUsers: UserProfile[] = [
   },
 ];
 
+const HISTORICAL_TUAN_ALIASES = [
+  "user_tuan_le_primary",
+  "user_1787990889812",
+  "user_1788359970116",
+  "user_1788455279250",
+];
+
+// In-memory authoritative stores so data is NEVER lost even if browser localStorage hits 5MB quota
+const memoryFoldersByUser = new Map<string, FolderNode[]>();
+const memoryDecksByUser = new Map<string, Deck[]>();
+const memorySharesByUser = new Map<string, FolderShareRequest[]>();
+let memoryUsersCache: UserProfile[] | null = null;
+
+function stripVietnameseAccentsClient(str: string): string {
+  return (str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .toLowerCase()
+    .trim();
+}
+
+function stripDeckForCompactStorage(d: Deck): Deck {
+  if (!d) return d;
+  const norm = normalizeDeckSafe(d);
+  return {
+    ...norm,
+    questions: [],
+    flashcards: [],
+    itemCount: norm.itemCount,
+  };
+}
+
+function stripFolderTreeForCompactStorage(nodes: FolderNode[]): FolderNode[] {
+  if (!Array.isArray(nodes)) return [];
+  return nodes.filter(Boolean).map((n) => ({
+    ...n,
+    decks: Array.isArray(n.decks) ? n.decks.map(stripDeckForCompactStorage) : [],
+    children: Array.isArray(n.children) ? stripFolderTreeForCompactStorage(n.children) : [],
+  }));
+}
+
+function stripShareRequestForCompactStorage(req: FolderShareRequest): FolderShareRequest {
+  if (!req) return req;
+  return {
+    ...req,
+    deckData: req.deckData ? stripDeckForCompactStorage(req.deckData) : undefined,
+    folderData: req.folderData ? stripFolderTreeForCompactStorage([req.folderData])[0] : undefined,
+  };
+}
+
+function safeSetLocalStorage(key: string, value: string, activeUserId?: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(key, value);
+    return;
+  } catch (e) {
+    // QuotaExceededError recovery: clean up legacy duplicate keys and inactive users' caches
+    try {
+      localStorage.removeItem("medlearn_share_requests");
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k || k === key || k === "medlearn_current_user" || k === "medlearn_users") continue;
+        if (k.startsWith("medlearn_share_requests_")) {
+          keysToRemove.push(k);
+        } else if (
+          activeUserId &&
+          (k.startsWith("medlearn_folders_") || k.startsWith("medlearn_custom_decks_")) &&
+          !k.endsWith(activeUserId)
+        ) {
+          keysToRemove.push(k);
+        }
+      }
+      for (const rk of keysToRemove) {
+        localStorage.removeItem(rk);
+      }
+      localStorage.setItem(key, value);
+    } catch (e2) {
+      // In-memory store still holds 100% of the data so execution continues safely
+    }
+  }
+}
+
 // Helper to safely get stored users with permanent persistence
-// NEVER removes existing registered users — only adds missing defaults
 const getStoredUsers = (): UserProfile[] => {
   if (typeof window === "undefined") return defaultUsers;
   try {
     const str = localStorage.getItem("medlearn_users");
-    let list: UserProfile[] = str ? JSON.parse(str) : [];
+    let list: UserProfile[] = str ? JSON.parse(str) : memoryUsersCache || [];
 
-    // Ensure list is always an array
     if (!Array.isArray(list)) list = [];
 
-    // Add default/demo users only if they don't already exist (match by id, email, OR username)
     for (const defU of defaultUsers) {
       const alreadyExists = list.some(
         (u) =>
@@ -123,15 +208,15 @@ const getStoredUsers = (): UserProfile[] => {
       }
     }
 
-    localStorage.setItem("medlearn_users", JSON.stringify(list));
+    memoryUsersCache = list;
+    safeSetLocalStorage("medlearn_users", JSON.stringify(list));
     return list;
   } catch (e) {
-    return defaultUsers;
+    return memoryUsersCache || defaultUsers;
   }
 };
 
 // Sync registered users bidirectionally between LocalStorage and Cloud Database
-// CRITICAL: This function MUST NEVER delete or overwrite an existing registered account
 const syncUsersWithCloud = async (): Promise<UserProfile[]> => {
   if (typeof window === "undefined") return defaultUsers;
   try {
@@ -143,28 +228,19 @@ const syncUsersWithCloud = async (): Promise<UserProfile[]> => {
     const cloudUsers: UserProfile[] = data.users;
     const localUsers = getStoredUsers();
 
-    // ========================================================================
-    // SAFE MERGE STRATEGY:
-    // 1. Start with ALL local users (never lose a local account)
-    // 2. Add cloud-only users that don't exist locally
-    // 3. For users that exist in BOTH, keep the version with more data/password
-    // ========================================================================
     const mergedMap = new Map<string, UserProfile>();
 
-    // Phase 1: Index ALL local users by ID, email, username
     localUsers.forEach((u) => {
-      mergedMap.set(u.id, u);
+      if (u && u.id) mergedMap.set(u.id, u);
     });
 
-    // Phase 2: Merge cloud users — only ADD new ones, never overwrite existing with password
     cloudUsers.forEach((cloudUser) => {
-      // Find existing local user by ID, email, or username
+      if (!cloudUser) return;
       let existingKey: string | null = null;
 
       if (mergedMap.has(cloudUser.id)) {
         existingKey = cloudUser.id;
       } else {
-        // Search by email or username
         for (const [key, localUser] of mergedMap.entries()) {
           const emailMatch =
             cloudUser.email &&
@@ -182,14 +258,11 @@ const syncUsersWithCloud = async (): Promise<UserProfile[]> => {
       }
 
       if (existingKey) {
-        // User exists locally — carefully merge, NEVER lose password or stats
         const existing = mergedMap.get(existingKey)!;
         const merged: UserProfile = {
           ...existing,
-          // Cloud password is authoritative for cross-device synchronization; fallback to local
           password: cloudUser.password || existing.password,
           id: cloudUser.id || existing.id,
-          // Keep higher stats
           totalQuestionsAnswered: Math.max(
             existing.totalQuestionsAnswered || 0,
             cloudUser.totalQuestionsAnswered || 0
@@ -202,7 +275,6 @@ const syncUsersWithCloud = async (): Promise<UserProfile[]> => {
             existing.streakCount || 1,
             cloudUser.streakCount || 1
           ),
-          // Keep the more complete email/username
           email: cloudUser.email || existing.email,
           username: cloudUser.username || existing.username,
           name: cloudUser.name || existing.name,
@@ -210,13 +282,13 @@ const syncUsersWithCloud = async (): Promise<UserProfile[]> => {
         };
         mergedMap.set(existingKey, merged);
       } else {
-        // New user from cloud — add it
         mergedMap.set(cloudUser.id || `cloud_${Date.now()}_${Math.random().toString(36).slice(2)}`, cloudUser);
       }
     });
 
     const merged = Array.from(mergedMap.values());
-    localStorage.setItem("medlearn_users", JSON.stringify(merged));
+    memoryUsersCache = merged;
+    safeSetLocalStorage("medlearn_users", JSON.stringify(merged));
 
     // Upload any local-only non-demo users to cloud
     const newLocalToUpload: UserProfile[] = [];
@@ -247,112 +319,545 @@ const syncUsersWithCloud = async (): Promise<UserProfile[]> => {
   }
 };
 
+export function normalizeDeckSafe(d: Deck): Deck {
+  if (!d) return d;
+  const questions = Array.isArray(d.questions) ? d.questions : [];
+  const flashcards = Array.isArray(d.flashcards) ? d.flashcards : [];
+  const computedCount =
+    d.type === "FLASHCARD"
+      ? flashcards.length || d.itemCount || 0
+      : questions.length || flashcards.length || d.itemCount || 0;
+  return {
+    ...d,
+    questions,
+    flashcards,
+    itemCount: computedCount,
+  };
+}
+
 export function mergeDecksSafely(listA: Deck[] = [], listB: Deck[] = []): Deck[] {
   const map = new Map<string, Deck>();
-  for (const d of listA) {
-    if (d && d.id) map.set(d.id, d);
-  }
-  for (const d of listB) {
-    if (!d || !d.id) continue;
+  const baseIdToKey = new Map<string, string>();
+  const sharedTitleToKey = new Map<string, string>();
+
+  const getBaseDeckTitle = (title?: string) =>
+    String(title || "")
+      .replace(/\s*\(Từ [^)]+\)\s*$/i, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+
+  const isLegacyTimestampSharedDeck = (id: string) => /^shared_deck_\d+$/.test(String(id));
+
+  const upsert = (rawD: Deck) => {
+    if (!rawD || !rawD.id) return;
+    const d = normalizeDeckSafe(rawD);
+    const baseId = String(d.id).replace(/^shared_deck_/, "");
+    const isShared =
+      String(d.id).startsWith("shared_deck_") ||
+      Boolean((d as any).isShared) ||
+      Boolean((d as any).sharedBy) ||
+      /\(Từ [^)]+\)/i.test(String(d.title || ""));
+    const cleanTitle = getBaseDeckTitle(d.title);
+
+    let matchKey: string | undefined = undefined;
     if (map.has(d.id)) {
-      const existing = map.get(d.id)!;
-      const countA = (existing.questions?.length || 0) + (existing.flashcards?.length || 0);
-      const countB = (d.questions?.length || 0) + (d.flashcards?.length || 0);
-      if (countB >= countA) {
-        map.set(d.id, { ...existing, ...d });
-      } else {
-        map.set(d.id, { ...d, ...existing });
+      matchKey = d.id;
+    } else if (baseId && baseIdToKey.has(baseId)) {
+      matchKey = baseIdToKey.get(baseId);
+    } else if (isShared && cleanTitle && sharedTitleToKey.has(cleanTitle)) {
+      matchKey = sharedTitleToKey.get(cleanTitle);
+    }
+
+    if (matchKey && map.has(matchKey)) {
+      const existing = map.get(matchKey)!;
+      const existQ = existing.questions?.length || 0;
+      const incQ = d.questions?.length || 0;
+      const existF = existing.flashcards?.length || 0;
+      const incF = d.flashcards?.length || 0;
+
+      const bestQuestions = incQ >= existQ ? d.questions : existing.questions;
+      const bestFlashcards = incF >= existF ? d.flashcards : existing.flashcards;
+
+      let chosenId = existing.id;
+      if (isLegacyTimestampSharedDeck(existing.id) && !isLegacyTimestampSharedDeck(d.id)) {
+        chosenId = d.id;
+      } else if (!String(existing.id).startsWith("shared_deck_") && String(d.id).startsWith("shared_deck_")) {
+        chosenId = existing.id;
       }
+
+      const merged =
+        incQ + incF >= existQ + existF
+          ? { ...existing, ...d, id: chosenId, questions: bestQuestions, flashcards: bestFlashcards }
+          : { ...d, ...existing, id: chosenId, questions: bestQuestions, flashcards: bestFlashcards };
+      const normalizedMerged = normalizeDeckSafe(merged);
+
+      if (chosenId !== matchKey) {
+        map.delete(matchKey);
+      }
+      map.set(chosenId, normalizedMerged);
+      baseIdToKey.set(baseId, chosenId);
+      baseIdToKey.set(String(chosenId).replace(/^shared_deck_/, ""), chosenId);
+      if (isShared && cleanTitle) sharedTitleToKey.set(cleanTitle, chosenId);
     } else {
       map.set(d.id, d);
+      if (baseId) baseIdToKey.set(baseId, d.id);
+      if (isShared && cleanTitle) sharedTitleToKey.set(cleanTitle, d.id);
     }
-  }
+  };
+
+  for (const rawD of listA) upsert(rawD);
+  for (const rawD of listB) upsert(rawD);
+
   return Array.from(map.values());
 }
 
 export function mergeFoldersSafely(listA: FolderNode[] = [], listB: FolderNode[] = []): FolderNode[] {
   const map = new Map<string, FolderNode>();
-  for (const f of listA) {
-    if (f && f.id) map.set(f.id, f);
-  }
-  for (const f of listB) {
-    if (!f || !f.id) continue;
+  const nameToKey = new Map<string, string>();
+
+  const normalizeFolderName = (name?: string) => {
+    const raw = String(name || "").trim();
+    if (raw === "📥 Tài Liệu Được Chia Sẻ" || raw === "Thư Mục Được Chia Sẻ") {
+      return "__shared_inbox__";
+    }
+    return raw
+      .replace(/\s*\(Từ [^)]+\)\s*$/i, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  };
+
+  const isLegacyTimestampSharedFolder = (id: string) => /^shared_folder_\d+$/.test(String(id));
+
+  const upsert = (f: FolderNode) => {
+    if (!f || !f.id) return;
+    const normName = normalizeFolderName(f.name);
+    let matchKey: string | undefined = undefined;
+
     if (map.has(f.id)) {
-      const existing = map.get(f.id)!;
+      matchKey = f.id;
+    } else if (f.id === "folder_shared_inbox" && nameToKey.has("__shared_inbox__")) {
+      matchKey = nameToKey.get("__shared_inbox__");
+    } else if (normName && nameToKey.has(normName)) {
+      matchKey = nameToKey.get(normName);
+    }
+
+    if (matchKey && map.has(matchKey)) {
+      const existing = map.get(matchKey)!;
       const mergedDecks = mergeDecksSafely(existing.decks || [], f.decks || []);
       const mergedChildren = mergeFoldersSafely(existing.children || [], f.children || []);
-      map.set(f.id, {
+
+      let chosenId = existing.id;
+      let chosenName = existing.name;
+      if (normName === "__shared_inbox__") {
+        chosenId = "folder_shared_inbox";
+        chosenName = "📥 Tài Liệu Được Chia Sẻ";
+      } else if (isLegacyTimestampSharedFolder(existing.id) && !isLegacyTimestampSharedFolder(f.id)) {
+        chosenId = f.id;
+        chosenName = f.name || existing.name;
+      }
+
+      const merged: FolderNode = {
         ...existing,
         ...f,
+        id: chosenId,
+        name: chosenName,
         decks: mergedDecks,
         children: mergedChildren,
-      });
+      };
+      if (chosenId !== matchKey) {
+        map.delete(matchKey);
+      }
+      map.set(chosenId, merged);
+      if (normName) nameToKey.set(normName, chosenId);
     } else {
-      map.set(f.id, f);
+      const canonical: FolderNode =
+        normName === "__shared_inbox__"
+          ? {
+              ...f,
+              id: "folder_shared_inbox",
+              name: "📥 Tài Liệu Được Chia Sẻ",
+              decks: mergeDecksSafely([], f.decks || []),
+              children: mergeFoldersSafely([], f.children || []),
+            }
+          : {
+              ...f,
+              decks: mergeDecksSafely([], f.decks || []),
+              children: mergeFoldersSafely([], f.children || []),
+            };
+      map.set(canonical.id, canonical);
+      if (normName) nameToKey.set(normName, canonical.id);
     }
-  }
+  };
+
+  for (const f of listA) upsert(f);
+  for (const f of listB) upsert(f);
+
   return Array.from(map.values());
 }
 
+/**
+ * Reconciles a user's folder tree and custom decks list so that:
+ * 1. Every deck inside every folder is hydrated with 100% of its questions/flashcards.
+ * 2. Every deck inside folders is also present in the master custom decks list.
+ * 3. Any orphan deck (in custom decks but not in any folder) is placed into
+ *    "📥 Tài Liệu Được Chia Sẻ" or "📚 Ngân Hàng Bộ Đề Của Tôi" so it is always visible.
+ */
+export function reconcileLocalFoldersAndDecks(
+  rawFolders: FolderNode[] = [],
+  rawDecks: Deck[] = []
+): { folders: FolderNode[]; decks: Deck[] } {
+  const extractDecksFromFolders = (nodes: FolderNode[]): Deck[] => {
+    let res: Deck[] = [];
+    for (const n of nodes || []) {
+      if (!n) continue;
+      if (Array.isArray(n.decks)) res.push(...n.decks);
+      if (Array.isArray(n.children)) res.push(...extractDecksFromFolders(n.children));
+    }
+    return res;
+  };
+
+  const embeddedDecks = extractDecksFromFolders(rawFolders);
+  const masterDecks = mergeDecksSafely(rawDecks, embeddedDecks);
+  const deckMap = new Map<string, Deck>();
+  for (const d of masterDecks) {
+    if (d && d.id) {
+      deckMap.set(d.id, d);
+      const baseId = String(d.id).replace(/^shared_deck_/, "");
+      if (!deckMap.has(baseId) || (d.questions?.length || 0) + (d.flashcards?.length || 0) > 0) {
+        if (!deckMap.has(baseId)) deckMap.set(baseId, d);
+      }
+      const sharedId = `shared_deck_${baseId}`;
+      if (!deckMap.has(sharedId)) deckMap.set(sharedId, d);
+    }
+  }
+
+  const linkedDeckIds = new Set<string>();
+
+  const hydrateTree = (nodes: FolderNode[]): FolderNode[] => {
+    return (nodes || []).filter(Boolean).map((node) => {
+      const hydratedDecks = Array.isArray(node.decks)
+        ? mergeDecksSafely([], node.decks).map((d) => {
+            const baseId = String(d.id || "").replace(/^shared_deck_/, "");
+            linkedDeckIds.add(d.id);
+            linkedDeckIds.add(baseId);
+            linkedDeckIds.add(`shared_deck_${baseId}`);
+            const found = deckMap.get(d.id) || deckMap.get(`shared_deck_${baseId}`) || deckMap.get(baseId);
+            if (found) {
+              return normalizeDeckSafe({
+                ...found,
+                ...d,
+                id: d.id,
+                questions: (d.questions?.length || 0) >= (found.questions?.length || 0) ? d.questions : found.questions,
+                flashcards: (d.flashcards?.length || 0) >= (found.flashcards?.length || 0) ? d.flashcards : found.flashcards,
+              });
+            }
+            return normalizeDeckSafe(d);
+          })
+        : [];
+      const hydratedChildren = Array.isArray(node.children)
+        ? hydrateTree(node.children)
+        : [];
+      return {
+        ...node,
+        decks: hydratedDecks,
+        children: hydratedChildren,
+      };
+    });
+  };
+
+  let hydratedFolders = hydrateTree(rawFolders);
+
+  const orphanSharedDecks: Deck[] = [];
+  const orphanPersonalDecks: Deck[] = [];
+
+  for (const d of masterDecks) {
+    if (!d || !d.id) continue;
+    const baseId = String(d.id).replace(/^shared_deck_/, "");
+    if (linkedDeckIds.has(d.id) || linkedDeckIds.has(baseId) || linkedDeckIds.has(`shared_deck_${baseId}`)) {
+      continue;
+    }
+    const isSharedDeck =
+      String(d.id).startsWith("shared_deck_") ||
+      Boolean((d as any).isShared) ||
+      Boolean((d as any).sharedBy) ||
+      (typeof d.title === "string" && d.title.includes("(Từ "));
+    if (isSharedDeck) {
+      orphanSharedDecks.push(d);
+    } else {
+      orphanPersonalDecks.push(d);
+    }
+  }
+
+  if (orphanSharedDecks.length > 0) {
+    const sharedIdx = hydratedFolders.findIndex(
+      (f) =>
+        f.id === "folder_shared_inbox" ||
+        f.name === "📥 Tài Liệu Được Chia Sẻ" ||
+        f.name === "Thư Mục Được Chia Sẻ"
+    );
+    if (sharedIdx !== -1) {
+      hydratedFolders[sharedIdx] = {
+        ...hydratedFolders[sharedIdx],
+        decks: mergeDecksSafely(hydratedFolders[sharedIdx].decks || [], orphanSharedDecks),
+      };
+    } else {
+      hydratedFolders.unshift({
+        id: "folder_shared_inbox",
+        name: "📥 Tài Liệu Được Chia Sẻ",
+        description: "Các bộ đề và tài liệu được đồng nghiệp, bạn học chia sẻ tới bạn",
+        color: "#4f46e5",
+        icon: "Folder",
+        isShared: true,
+        decks: orphanSharedDecks,
+        children: [],
+        createdAt: new Date().toLocaleDateString("vi-VN"),
+      });
+    }
+  }
+
+  if (orphanPersonalDecks.length > 0) {
+    const personalIdx = hydratedFolders.findIndex(
+      (f) =>
+        f.id === "folder_personal_bank" ||
+        f.name === "📚 Ngân Hàng Bộ Đề Của Tôi" ||
+        f.name === "Thư Mục Gốc"
+    );
+    if (personalIdx !== -1) {
+      hydratedFolders[personalIdx] = {
+        ...hydratedFolders[personalIdx],
+        decks: mergeDecksSafely(hydratedFolders[personalIdx].decks || [], orphanPersonalDecks),
+      };
+    } else {
+      hydratedFolders.push({
+        id: "folder_personal_bank",
+        name: "📚 Ngân Hàng Bộ Đề Của Tôi",
+        description: "Tổng hợp các bộ đề trắc nghiệm MCQ và Flashcard cá nhân của bạn",
+        color: "#0284c7",
+        icon: "Folder",
+        decks: orphanPersonalDecks,
+        children: [],
+        createdAt: new Date().toLocaleDateString("vi-VN"),
+      });
+    }
+  }
+
+  return {
+    folders: hydratedFolders,
+    decks: masterDecks,
+  };
+}
+
+/**
+ * Integrates any non-rejected incoming shareRequests into local folders & decks
+ * using deterministic IDs so shared content is immediately accessible at the destination.
+ */
+function integrateShareRequestsIntoLocalData(
+  userId: string,
+  reqs: FolderShareRequest[]
+): boolean {
+  if (typeof window === "undefined" || !userId || !Array.isArray(reqs) || reqs.length === 0) {
+    return false;
+  }
+
+  try {
+    const foldersKey = `medlearn_folders_${userId}`;
+    const decksKey = `medlearn_custom_decks_${userId}`;
+
+    let localFolders: FolderNode[] = memoryFoldersByUser.get(userId) || [];
+    let localDecks: Deck[] = memoryDecksByUser.get(userId) || [];
+    try {
+      const fRaw = localStorage.getItem(foldersKey);
+      if (fRaw) localFolders = mergeFoldersSafely(localFolders, JSON.parse(fRaw));
+    } catch (e) {}
+    try {
+      const dRaw = localStorage.getItem(decksKey);
+      if (dRaw) localDecks = mergeDecksSafely(localDecks, JSON.parse(dRaw));
+    } catch (e) {}
+
+    let changed = false;
+
+    for (const req of reqs) {
+      if (!req || req.status === "REJECTED") continue;
+      const ownerName = req.ownerName || "Đồng nghiệp";
+      const isDeckShare = req.itemType === "DECK" || (!req.folderData && Boolean(req.deckData));
+
+      if (isDeckShare && req.deckData) {
+        const baseDeckId = String(req.deckData.id || "").replace(/^shared_deck_/, "");
+        if (!baseDeckId) continue;
+        const sharedDeckId = `shared_deck_${baseDeckId}`;
+        const baseTitle = String(req.deckData.title || "Bộ Đề Chia Sẻ").replace(/\s*\(Từ [^)]+\)\s*$/, "");
+
+        const sharedDeckCopy: Deck = normalizeDeckSafe({
+          ...req.deckData,
+          id: sharedDeckId,
+          title: `${baseTitle} (Từ ${ownerName})`,
+          updatedAt: req.deckData.updatedAt || new Date().toISOString().split("T")[0],
+        });
+
+        const existingDeck = localDecks.find((d) => d.id === sharedDeckId);
+        const existingItems = (existingDeck?.questions?.length || 0) + (existingDeck?.flashcards?.length || 0);
+        const incomingItems = (sharedDeckCopy.questions?.length || 0) + (sharedDeckCopy.flashcards?.length || 0);
+
+        if (!existingDeck || incomingItems > existingItems) {
+          localDecks = mergeDecksSafely(localDecks, [sharedDeckCopy]);
+          changed = true;
+        }
+      } else if (req.folderData) {
+        const extractedDecks: Deck[] = [];
+        const buildSharedTree = (node: FolderNode): FolderNode => {
+          const baseFolderId = String(node.id || "folder").replace(/^shared_folder_/, "");
+          const sharedFolderId = `shared_folder_${baseFolderId}`;
+          const baseFolderName = String(node.name || "Thư Mục Chia Sẻ").replace(/\s*\(Từ [^)]+\)\s*$/, "");
+
+          const nodeDecks = Array.isArray(node.decks)
+            ? node.decks.map((d) => {
+                const baseDeckId = String(d.id || "deck").replace(/^shared_deck_/, "");
+                const sharedDeckId = `shared_deck_${baseDeckId}`;
+                const baseTitle = String(d.title || "Bộ Đề").replace(/\s*\(Từ [^)]+\)\s*$/, "");
+                const copy = normalizeDeckSafe({
+                  ...d,
+                  id: sharedDeckId,
+                  title: `${baseTitle} (Từ ${ownerName})`,
+                  updatedAt: d.updatedAt || new Date().toISOString().split("T")[0],
+                });
+                extractedDecks.push(copy);
+                return copy;
+              })
+            : [];
+
+          const nodeChildren = Array.isArray(node.children)
+            ? node.children.map((c) => buildSharedTree(c))
+            : [];
+
+          return {
+            ...node,
+            id: sharedFolderId,
+            name: `${baseFolderName} (Từ ${ownerName})`,
+            isShared: true,
+            sharedBy: ownerName,
+            decks: nodeDecks,
+            children: nodeChildren,
+          };
+        };
+
+        const sharedFolderCopy = buildSharedTree(req.folderData);
+        const existsFolder = localFolders.some((f) => f.id === sharedFolderCopy.id);
+        localFolders = mergeFoldersSafely([sharedFolderCopy], localFolders);
+        localDecks = mergeDecksSafely(localDecks, extractedDecks);
+        if (!existsFolder || extractedDecks.length > 0) {
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      const reconciled = reconcileLocalFoldersAndDecks(localFolders, localDecks);
+      memoryFoldersByUser.set(userId, reconciled.folders);
+      memoryDecksByUser.set(userId, reconciled.decks);
+      safeSetLocalStorage(foldersKey, JSON.stringify(stripFolderTreeForCompactStorage(reconciled.folders)), userId);
+      safeSetLocalStorage(decksKey, JSON.stringify(reconciled.decks), userId);
+      window.dispatchEvent(
+        new CustomEvent("medlearn_data_synced", {
+          detail: { userId, folders: reconciled.folders, decks: reconciled.decks },
+        })
+      );
+    }
+
+    return changed;
+  } catch (e) {
+    return false;
+  }
+}
+
 // Sync folders and custom decks for a user from Cloud Database with Non-Destructive Deep Merge
-const syncUserDataFromCloud = async (userId: string, email?: string): Promise<{ folders: FolderNode[]; decks: Deck[] }> => {
+const syncUserDataFromCloud = async (
+  userId: string,
+  email?: string,
+  username?: string
+): Promise<{ folders: FolderNode[]; decks: Deck[] }> => {
   if (typeof window === "undefined" || !userId) return { folders: [], decks: [] };
   try {
     const params = new URLSearchParams();
     params.set("userId", userId);
     if (email) params.set("email", email.toLowerCase().trim());
+    if (username) params.set("username", username.toLowerCase().trim());
 
     const res = await fetch(`/api/cloud-sync/user-data?${params.toString()}`, {
       cache: "no-store",
     });
-    if (!res.ok) return { folders: [], decks: [] };
+    if (!res.ok) return { folders: memoryFoldersByUser.get(userId) || [], decks: memoryDecksByUser.get(userId) || [] };
     const data = await res.json();
-    if (!data.success) return { folders: [], decks: [] };
+    if (!data.success) return { folders: memoryFoldersByUser.get(userId) || [], decks: memoryDecksByUser.get(userId) || [] };
 
     const foldersKey = `medlearn_folders_${userId}`;
     const decksKey = `medlearn_custom_decks_${userId}`;
 
-    const localFoldersRaw = localStorage.getItem(foldersKey);
-    const localDecksRaw = localStorage.getItem(decksKey);
-
-    const localFolders: FolderNode[] = localFoldersRaw ? JSON.parse(localFoldersRaw) : [];
-    const localDecks: Deck[] = localDecksRaw ? JSON.parse(localDecksRaw) : [];
+    let localFolders: FolderNode[] = memoryFoldersByUser.get(userId) || [];
+    let localDecks: Deck[] = memoryDecksByUser.get(userId) || [];
+    try {
+      const localFoldersRaw = localStorage.getItem(foldersKey);
+      if (localFoldersRaw) localFolders = mergeFoldersSafely(localFolders, JSON.parse(localFoldersRaw));
+    } catch (e) {}
+    try {
+      const localDecksRaw = localStorage.getItem(decksKey);
+      if (localDecksRaw) localDecks = mergeDecksSafely(localDecks, JSON.parse(localDecksRaw));
+    } catch (e) {}
 
     const cloudFolders: FolderNode[] = Array.isArray(data.folders) ? data.folders : [];
     const cloudDecks: Deck[] = Array.isArray(data.decks) ? data.decks : [];
 
-    // Deep merge both lists safely
+    // Deep merge both lists safely and reconcile folders <-> decks
     const mergedFolders = mergeFoldersSafely(localFolders, cloudFolders);
     const mergedDecks = mergeDecksSafely(localDecks, cloudDecks);
+    const reconciled = reconcileLocalFoldersAndDecks(mergedFolders, mergedDecks);
 
-    localStorage.setItem(foldersKey, JSON.stringify(mergedFolders));
-    localStorage.setItem(decksKey, JSON.stringify(mergedDecks));
+    // Update authoritative in-memory caches first, then persist safely to localStorage
+    memoryFoldersByUser.set(userId, reconciled.folders);
+    memoryDecksByUser.set(userId, reconciled.decks);
+    safeSetLocalStorage(foldersKey, JSON.stringify(stripFolderTreeForCompactStorage(reconciled.folders)), userId);
+    safeSetLocalStorage(decksKey, JSON.stringify(reconciled.decks), userId);
 
     // If local had items cloud didn't, push merged back to cloud asynchronously
-    if (mergedFolders.length > cloudFolders.length || mergedDecks.length > cloudDecks.length) {
+    const cloudFolderIds = new Set(cloudFolders.map((f) => f?.id).filter(Boolean));
+    const cloudDeckIds = new Set(cloudDecks.map((d) => d?.id).filter(Boolean));
+    const hasLocalOnlyFolder = localFolders.some((f) => f?.id && !cloudFolderIds.has(f.id));
+    const hasLocalOnlyDeck = localDecks.some((d) => d?.id && !cloudDeckIds.has(d.id));
+
+    if (hasLocalOnlyFolder || hasLocalOnlyDeck) {
       fetch("/api/cloud-sync/user-data", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId, email, folders: mergedFolders, decks: mergedDecks }),
+        body: JSON.stringify({
+          userId,
+          email,
+          username,
+          folders: stripFolderTreeForCompactStorage(reconciled.folders),
+          decks: reconciled.decks,
+        }),
       }).catch(() => {});
     }
 
     if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("medlearn_data_synced", {
-        detail: { userId, folders: mergedFolders, decks: mergedDecks }
-      }));
+      window.dispatchEvent(
+        new CustomEvent("medlearn_data_synced", {
+          detail: { userId, folders: reconciled.folders, decks: reconciled.decks },
+        })
+      );
     }
 
-    return { folders: mergedFolders, decks: mergedDecks };
+    return reconciled;
   } catch (e) {
-    return { folders: [], decks: [] };
+    return { folders: memoryFoldersByUser.get(userId) || [], decks: memoryDecksByUser.get(userId) || [] };
   }
 };
 
 // Helper to sync share requests from cloud with per-user scoping
+// Returns null on network error so existing shareRequests state is NEVER wiped out by transient glitches
 const syncShareRequestsFromCloud = async (
   currentUser: UserProfile
-): Promise<FolderShareRequest[]> => {
+): Promise<FolderShareRequest[] | null> => {
   if (typeof window === "undefined" || !currentUser || currentUser.isDemo) return [];
   try {
     const params = new URLSearchParams();
@@ -366,17 +871,25 @@ const syncShareRequestsFromCloud = async (
       `/api/cloud-sync/share-requests?${params.toString()}`,
       { cache: "no-store" }
     );
-    if (!res.ok) return [];
+    if (!res.ok) return null;
     const data = await res.json();
     if (data.success && Array.isArray(data.shareRequests)) {
-      // Scoped key per user
+      // 1. First integrate full hydrated decks/folders into local & in-memory library
+      integrateShareRequestsIntoLocalData(currentUser.id, data.shareRequests);
+
+      // 2. Save in memory and compactly in localStorage (never throws QuotaExceededError)
+      memorySharesByUser.set(currentUser.id, data.shareRequests);
       const scopedKey = `medlearn_share_requests_${currentUser.id}`;
-      localStorage.setItem(scopedKey, JSON.stringify(data.shareRequests));
-      localStorage.setItem("medlearn_share_requests", JSON.stringify(data.shareRequests));
+      const compactReqs = data.shareRequests.map(stripShareRequestForCompactStorage);
+      safeSetLocalStorage(scopedKey, JSON.stringify(compactReqs), currentUser.id);
+      try {
+        localStorage.removeItem("medlearn_share_requests");
+      } catch (e) {}
+
       return data.shareRequests;
     }
   } catch (e) {}
-  return [];
+  return null;
 };
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -389,9 +902,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Initialize from LocalStorage and sync in background with Cloud
   useEffect(() => {
     try {
-      getStoredUsers(); // Seed and persist users
+      getStoredUsers();
 
-      // Check active logged-in session
       const activeUserStr = localStorage.getItem("medlearn_current_user");
       if (activeUserStr) {
         const parsedUser: UserProfile = JSON.parse(activeUserStr);
@@ -399,11 +911,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         parsedUser.streakCount = parsedUser.streakCount ?? 1;
         setUser(parsedUser);
 
-        // Load Share Requests from user scoped key
         const scopedKey = `medlearn_share_requests_${parsedUser.id}`;
-        const storedShares = localStorage.getItem(scopedKey) || localStorage.getItem("medlearn_share_requests");
+        const storedShares =
+          localStorage.getItem(scopedKey) || localStorage.getItem("medlearn_share_requests");
         if (storedShares) {
-          setShareRequests(JSON.parse(storedShares));
+          const parsedShares = JSON.parse(storedShares);
+          setShareRequests(parsedShares);
+          integrateShareRequestsIntoLocalData(parsedUser.id, parsedShares);
         }
       } else {
         setUser(null);
@@ -416,50 +930,78 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setIsLoading(false);
     }
 
-    // Run background cloud sync
+    // Run background cloud sync on startup
     syncUsersWithCloud().then(() => {
       const activeUserStr = localStorage.getItem("medlearn_current_user");
       if (activeUserStr) {
-        const parsed = JSON.parse(activeUserStr);
-        if (parsed?.id && !parsed.isDemo) {
-          syncUserDataFromCloud(parsed.id, parsed.email);
-          syncShareRequestsFromCloud(parsed).then((reqs) => {
-            if (reqs) {
-              setShareRequests(reqs);
-            }
-          });
-        }
+        try {
+          const parsed = JSON.parse(activeUserStr);
+          if (parsed?.id && !parsed.isDemo) {
+            syncUserDataFromCloud(parsed.id, parsed.email, parsed.username);
+            syncShareRequestsFromCloud(parsed).then((reqs) => {
+              if (reqs !== null) {
+                setShareRequests(reqs);
+              }
+            });
+          }
+        } catch (e) {}
       }
     });
   }, []);
 
-  // Polling for share requests every 15s in background
+  // Real-time background polling (every 10s) + instant sync on tab focus/visibility
   useEffect(() => {
     if (!user || user.isDemo) return;
 
-    const interval = setInterval(() => {
+    const performBackgroundSync = () => {
       syncShareRequestsFromCloud(user).then((reqs) => {
-        if (reqs) {
+        if (reqs !== null) {
           setShareRequests(reqs);
         }
       });
-    }, 15000);
+      syncUserDataFromCloud(user.id, user.email, user.username);
+    };
 
-    return () => clearInterval(interval);
+    const interval = setInterval(performBackgroundSync, 10000);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        performBackgroundSync();
+      }
+    };
+
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+    };
   }, [user]);
 
   const refreshShareRequests = async (): Promise<FolderShareRequest[]> => {
     if (!user || user.isDemo) return [];
-    const reqs = await syncShareRequestsFromCloud(user);
-    setShareRequests(reqs);
-    return reqs;
+    const [, reqs] = await Promise.all([
+      syncUserDataFromCloud(user.id, user.email, user.username),
+      syncShareRequestsFromCloud(user),
+    ]);
+    if (reqs !== null) {
+      setShareRequests(reqs);
+      return reqs;
+    }
+    return shareRequests;
   };
 
   const syncCloudData = async (): Promise<void> => {
     if (!user || user.isDemo) return;
-    await syncUserDataFromCloud(user.id, user.email);
-    const reqs = await syncShareRequestsFromCloud(user);
-    setShareRequests(reqs);
+    const [, reqs] = await Promise.all([
+      syncUserDataFromCloud(user.id, user.email, user.username),
+      syncShareRequestsFromCloud(user),
+    ]);
+    if (reqs !== null) {
+      setShareRequests(reqs);
+    }
   };
 
   // DAILY CHECK-IN & STREAK SYSTEM
@@ -515,6 +1057,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       localStorage.setItem("medlearn_users", JSON.stringify(list));
     }
 
+    fetch("/api/cloud-sync/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user: updatedUser }),
+    }).catch(() => {});
+
     return {
       success: true,
       newStreak,
@@ -567,6 +1115,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       list[idx] = updatedUser;
       localStorage.setItem("medlearn_users", JSON.stringify(list));
     }
+
+    if (!user.isDemo) {
+      fetch("/api/cloud-sync/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user: updatedUser }),
+      }).catch(() => {});
+    }
   };
 
   // LEADERBOARD RANKINGS GENERATION
@@ -610,14 +1166,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  // LOGIN METHOD (Cross-Device Cloud-Synchronized)
   // LOGIN METHOD (Server-Authoritative Cross-Device Authentication)
   const login = async (
     identity: string,
     pass: string
   ): Promise<{ success: boolean; error?: string }> => {
     try {
-      const cleanIdentity = identity.trim().toLowerCase();
+      const cleanIdentity = identity.trim().toLowerCase().replace(/^@/, "");
       const cleanPass = pass.trim();
 
       if (!cleanIdentity || !cleanPass) {
@@ -637,8 +1192,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         if (data.success && data.user) {
           const found: UserProfile = data.user;
-          setUser(found);
-          localStorage.setItem("medlearn_current_user", JSON.stringify(found));
+          safeSetLocalStorage("medlearn_current_user", JSON.stringify(found), found.id);
 
           // Save/Update in local users list for offline caching
           const localList = getStoredUsers();
@@ -653,29 +1207,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           } else {
             localList.push(found);
           }
-          localStorage.setItem("medlearn_users", JSON.stringify(localList));
+          memoryUsersCache = localList;
+          safeSetLocalStorage("medlearn_users", JSON.stringify(localList), found.id);
 
-          // Download user's folders, custom decks & share requests from cloud onto this device
+          // Download & reconcile user's folders, custom decks & share requests BEFORE setting user state
+          // so that the very first UI render has 100% of cloud data ready
           if (!found.isDemo) {
-            await syncUserDataFromCloud(found.id, found.email);
-            const reqs = await syncShareRequestsFromCloud(found);
+            const [, reqs] = await Promise.all([
+              syncUserDataFromCloud(found.id, found.email, found.username),
+              syncShareRequestsFromCloud(found),
+            ]);
             setShareRequests(reqs || []);
+          } else {
+            setShareRequests([]);
           }
 
+          setUser(found);
           return { success: true };
         } else if (data.error) {
-          // If server explicitly said wrong password or account doesn't exist, return it directly
           return { success: false, error: data.error };
         }
       } catch (networkErr) {
         // Network failure (offline mode) -> fallback to local cache below
       }
 
-      // Step 2: Offline Fallback Check (when completely disconnected from Internet)
+      // Step 2: Offline Fallback Check
       const usersList = getStoredUsers();
       const accountMatch = usersList.find((u) => {
         const emailMatch = u.email?.trim().toLowerCase() === cleanIdentity;
-        const usernameMatch = u.username?.trim().toLowerCase() === cleanIdentity;
+        const usernameMatch = u.username?.trim().toLowerCase().replace(/^@/, "") === cleanIdentity;
         return emailMatch || usernameMatch;
       });
 
@@ -693,14 +1253,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         };
       }
 
-      setUser(accountMatch);
-      localStorage.setItem("medlearn_current_user", JSON.stringify(accountMatch));
+      safeSetLocalStorage("medlearn_current_user", JSON.stringify(accountMatch), accountMatch.id);
       if (!accountMatch.isDemo) {
         const scopedShares = localStorage.getItem(`medlearn_share_requests_${accountMatch.id}`);
         if (scopedShares) {
-          try { setShareRequests(JSON.parse(scopedShares)); } catch (e) {}
+          try {
+            const parsedShares = JSON.parse(scopedShares);
+            setShareRequests(parsedShares);
+            integrateShareRequestsIntoLocalData(accountMatch.id, parsedShares);
+          } catch (e) {}
         }
       }
+      setUser(accountMatch);
       return { success: true };
     } catch (e) {
       return { success: false, error: "Đã xảy ra lỗi đăng nhập, vui lòng thử lại!" };
@@ -718,7 +1282,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }): Promise<{ success: boolean; error?: string }> => {
     try {
       const cleanEmail = data.email.trim().toLowerCase();
-      const cleanUsername = data.username.trim().toLowerCase();
+      const cleanUsername = data.username.trim().toLowerCase().replace(/^@/, "");
       const cleanPass = data.password.trim();
 
       if (!cleanEmail || !cleanUsername || !cleanPass) {
@@ -728,7 +1292,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         };
       }
 
-      // Step 1: Direct Server-Side Registration in Cloud Database
       try {
         const res = await fetch("/api/auth/register", {
           method: "POST",
@@ -749,7 +1312,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
 
         const newUser: UserProfile = resData.user;
-        setUser(newUser);
         localStorage.setItem("medlearn_current_user", JSON.stringify(newUser));
 
         const list = getStoredUsers();
@@ -757,6 +1319,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         localStorage.setItem("medlearn_users", JSON.stringify(list));
         localStorage.setItem(`medlearn_folders_${newUser.id}`, JSON.stringify([]));
         localStorage.setItem(`medlearn_custom_decks_${newUser.id}`, JSON.stringify([]));
+        setShareRequests([]);
+        setUser(newUser);
 
         return { success: true };
       } catch (networkErr) {
@@ -779,9 +1343,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     identity: string
   ): Promise<{ success: boolean; user?: UserProfile; error?: string }> => {
     try {
-      const cleanIdentity = identity.toLowerCase().trim();
+      const cleanIdentity = identity.toLowerCase().trim().replace(/^@/, "");
 
-      // 1. Direct server-side check against live cloud
       try {
         const res = await fetch(`/api/auth/reset-password?identity=${encodeURIComponent(cleanIdentity)}`, {
           cache: "no-store",
@@ -794,12 +1357,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (e) {}
 
-      // 2. Fallback to local cache
       const usersList = getStoredUsers();
       const found = usersList.find(
         (u) =>
           u.email?.trim().toLowerCase() === cleanIdentity ||
-          u.username?.trim().toLowerCase() === cleanIdentity
+          u.username?.trim().toLowerCase().replace(/^@/, "") === cleanIdentity
       );
 
       if (!found) {
@@ -821,14 +1383,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     newPass: string
   ): Promise<{ success: boolean; error?: string }> => {
     try {
-      const cleanIdentity = identity.toLowerCase().trim();
+      const cleanIdentity = identity.toLowerCase().trim().replace(/^@/, "");
       const cleanPass = newPass.trim();
 
       if (!cleanIdentity || !cleanPass) {
         return { success: false, error: "Vui lòng nhập mật khẩu mới!" };
       }
 
-      // 1. Direct Server-Side Password Reset in Cloud Database
       try {
         const res = await fetch("/api/auth/reset-password", {
           method: "POST",
@@ -842,12 +1403,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (e) {}
 
-      // Update in local cache
       const usersList = getStoredUsers();
       const targetIdx = usersList.findIndex(
         (u) =>
           u.email?.trim().toLowerCase() === cleanIdentity ||
-          u.username?.trim().toLowerCase() === cleanIdentity
+          u.username?.trim().toLowerCase().replace(/^@/, "") === cleanIdentity
       );
       if (targetIdx !== -1) {
         usersList[targetIdx].password = cleanPass;
@@ -871,52 +1431,98 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const uid = targetUserId || user?.id;
     if (!uid || user?.isDemo) return;
     try {
-      const foldersRaw = localStorage.getItem(`medlearn_folders_${uid}`);
-      const decksRaw = localStorage.getItem(`medlearn_custom_decks_${uid}`);
+      let foldersToPush = memoryFoldersByUser.get(uid);
+      let decksToPush = memoryDecksByUser.get(uid);
+      if (!foldersToPush) {
+        const foldersRaw = localStorage.getItem(`medlearn_folders_${uid}`);
+        if (foldersRaw) foldersToPush = JSON.parse(foldersRaw);
+      }
+      if (!decksToPush) {
+        const decksRaw = localStorage.getItem(`medlearn_custom_decks_${uid}`);
+        if (decksRaw) decksToPush = JSON.parse(decksRaw);
+      }
       fetch("/api/cloud-sync/user-data", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           userId: uid,
           email: user?.email,
-          folders: foldersRaw ? JSON.parse(foldersRaw) : undefined,
-          decks: decksRaw ? JSON.parse(decksRaw) : undefined,
+          username: user?.username,
+          folders: foldersToPush ? stripFolderTreeForCompactStorage(foldersToPush) : undefined,
+          decks: decksToPush,
         }),
       }).catch(() => {});
     } catch (e) {}
   };
 
-  // USER FOLDERS
-  const getUserFolders = (): FolderNode[] => {
-    if (typeof window === "undefined") return [];
+  // Helper to read raw custom decks for the active user (including historical aliases)
+  const getRawUserCustomDecks = (): Deck[] => {
+    if (typeof window === "undefined" || !user) return [];
+    let merged: Deck[] = memoryDecksByUser.get(user.id) || [];
     try {
-      if (!user) return [];
-      const key = `medlearn_folders_${user.id}`;
-      const stored = localStorage.getItem(key);
-      if (stored) {
-        return JSON.parse(stored);
+      const primaryStr = localStorage.getItem(`medlearn_custom_decks_${user.id}`);
+      if (primaryStr) {
+        merged = mergeDecksSafely(merged, JSON.parse(primaryStr));
       }
-      // Check historical aliases if user_tuan_le_primary or leanhtuan812006@gmail.com
-      if (!stored && (user.id === "user_tuan_le_primary" || user.email?.toLowerCase() === "leanhtuan812006@gmail.com")) {
-        for (const aliasId of ["user_1787990889812", "user_1788359970116", "user_1788455279250"]) {
-          const aliasStored = localStorage.getItem(`medlearn_folders_${aliasId}`);
-          if (aliasStored) {
+      if (
+        user.id === "user_tuan_le_primary" ||
+        user.email?.toLowerCase() === "leanhtuan812006@gmail.com"
+      ) {
+        for (const aliasId of HISTORICAL_TUAN_ALIASES) {
+          const memAlias = memoryDecksByUser.get(aliasId);
+          if (memAlias) merged = mergeDecksSafely(merged, memAlias);
+          const aliasStr = localStorage.getItem(`medlearn_custom_decks_${aliasId}`);
+          if (aliasStr) {
             try {
-              const parsedAlias = JSON.parse(aliasStored);
-              if (Array.isArray(parsedAlias) && parsedAlias.length > 0) {
-                localStorage.setItem(key, aliasStored);
-                return parsedAlias;
-              }
+              merged = mergeDecksSafely(merged, JSON.parse(aliasStr));
             } catch (e) {}
           }
         }
       }
+    } catch (e) {}
+    return merged;
+  };
+
+  // USER FOLDERS (Always reconciled with user's custom decks so no deck or question is ever missing)
+  const getUserFolders = (): FolderNode[] => {
+    if (typeof window === "undefined") return [];
+    try {
+      if (!user) return [];
       if (user.isDemo) {
         return MOCK_FOLDERS;
       }
-      return [];
+
+      const key = `medlearn_folders_${user.id}`;
+      let rawFolders: FolderNode[] = memoryFoldersByUser.get(user.id) || [];
+      const stored = localStorage.getItem(key);
+      if (stored) {
+        try {
+          rawFolders = mergeFoldersSafely(rawFolders, JSON.parse(stored));
+        } catch (e) {}
+      }
+
+      if (
+        user.id === "user_tuan_le_primary" ||
+        user.email?.toLowerCase() === "leanhtuan812006@gmail.com"
+      ) {
+        for (const aliasId of HISTORICAL_TUAN_ALIASES) {
+          const memAlias = memoryFoldersByUser.get(aliasId);
+          if (memAlias) rawFolders = mergeFoldersSafely(rawFolders, memAlias);
+          const aliasStored = localStorage.getItem(`medlearn_folders_${aliasId}`);
+          if (aliasStored) {
+            try {
+              rawFolders = mergeFoldersSafely(rawFolders, JSON.parse(aliasStored));
+            } catch (e) {}
+          }
+        }
+      }
+
+      const rawDecks = getRawUserCustomDecks();
+      const reconciled = reconcileLocalFoldersAndDecks(rawFolders, rawDecks);
+
+      return reconciled.folders;
     } catch (e) {
-      return [];
+      return memoryFoldersByUser.get(user?.id || "") || [];
     }
   };
 
@@ -926,16 +1532,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (user.isDemo) {
         return { success: false, error: "Tài khoản Mẫu ở chế độ Chỉ Xem, không thể tạo hoặc sửa đổi thư mục!" };
       }
-      const key = `medlearn_folders_${user.id}`;
-      localStorage.setItem(key, JSON.stringify(folders));
 
-      // Asynchronously push to cloud with non-destructive merge
+      const rawDecks = getRawUserCustomDecks();
+      const reconciled = reconcileLocalFoldersAndDecks(folders, rawDecks);
+
+      memoryFoldersByUser.set(user.id, reconciled.folders);
+      memoryDecksByUser.set(user.id, reconciled.decks);
+      safeSetLocalStorage(`medlearn_folders_${user.id}`, JSON.stringify(stripFolderTreeForCompactStorage(reconciled.folders)), user.id);
+      safeSetLocalStorage(`medlearn_custom_decks_${user.id}`, JSON.stringify(reconciled.decks), user.id);
+
       pushUserDecksAndFoldersToCloud(user.id);
 
       if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("medlearn_data_synced", {
-          detail: { userId: user.id, folders }
-        }));
+        window.dispatchEvent(
+          new CustomEvent("medlearn_data_synced", {
+            detail: { userId: user.id, folders: reconciled.folders, decks: reconciled.decks },
+          })
+        );
       }
 
       return { success: true };
@@ -944,25 +1557,96 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  // SCOPED DECKS PER USER (100% Data Isolation)
+  // SCOPED DECKS PER USER (100% Data Isolation + Full Content Hydration)
   const getUserDecks = (typeFilter?: "MCQ" | "FLASHCARD"): DeckWithFolder[] => {
-    if (typeof window === "undefined") return [];
-    if (!user) return [];
+    if (typeof window === "undefined" || !user) return [];
+
+    // Build a master map of all decks from custom_decks, folders, and active shareRequests
+    const rawCustomDecks = getRawUserCustomDecks();
+    const folders = getUserFolders();
+
+    const deckMasterMap = new Map<string, Deck>();
+    for (const d of rawCustomDecks) {
+      if (d && d.id) deckMasterMap.set(d.id, normalizeDeckSafe(d));
+    }
+
+    // Also include any decks from non-rejected shareRequests as an extra safety net
+    for (const req of shareRequests || []) {
+      if (!req || req.status === "REJECTED") continue;
+      if (req.deckData && req.deckData.id) {
+        const baseId = String(req.deckData.id).replace(/^shared_deck_/, "");
+        const sharedId = `shared_deck_${baseId}`;
+        const hydrated = normalizeDeckSafe({
+          ...req.deckData,
+          id: sharedId,
+          title: req.deckData.title?.includes("(Từ ")
+            ? req.deckData.title
+            : `${req.deckData.title || "Bộ đề chia sẻ"} (Từ ${req.ownerName || "Đồng nghiệp"})`,
+        });
+        const merged = mergeDecksSafely(
+          deckMasterMap.has(sharedId) ? [deckMasterMap.get(sharedId)!] : [],
+          [hydrated]
+        )[0];
+        if (merged) deckMasterMap.set(sharedId, merged);
+      }
+      if (req.folderData) {
+        const collectFromReqFolder = (node: FolderNode) => {
+          for (const d of node.decks || []) {
+            if (!d || !d.id) continue;
+            const baseId = String(d.id).replace(/^shared_deck_/, "");
+            const sharedId = `shared_deck_${baseId}`;
+            const hydrated = normalizeDeckSafe({
+              ...d,
+              id: sharedId,
+              title: d.title?.includes("(Từ ")
+                ? d.title
+                : `${d.title || "Bộ đề chia sẻ"} (Từ ${req.ownerName || "Đồng nghiệp"})`,
+            });
+            const merged = mergeDecksSafely(
+              deckMasterMap.has(sharedId) ? [deckMasterMap.get(sharedId)!] : [],
+              [hydrated]
+            )[0];
+            if (merged) deckMasterMap.set(sharedId, merged);
+          }
+          for (const child of node.children || []) {
+            collectFromReqFolder(child);
+          }
+        };
+        collectFromReqFolder(req.folderData);
+      }
+    }
 
     const collected: DeckWithFolder[] = [];
     const visitedIds = new Set<string>();
 
-    // 1. Traverse current user's folders
-    const folders = getUserFolders();
+    const matchesFilter = (d: Deck) => {
+      if (!typeFilter) return true;
+      if (d.type === typeFilter) return true;
+      if (typeFilter === "MCQ" && Array.isArray(d.questions) && d.questions.length > 0 && d.type !== "FLASHCARD") {
+        return true;
+      }
+      if (typeFilter === "FLASHCARD" && Array.isArray(d.flashcards) && d.flashcards.length > 0 && d.type !== "MCQ") {
+        return true;
+      }
+      return false;
+    };
+
+    // 1. Traverse user's reconciled folders
     function traverse(nodes: FolderNode[], pathPrefix: string = "") {
       for (const f of nodes) {
         const currentPath = pathPrefix ? `${pathPrefix} > ${f.name}` : f.name;
         if (f.decks && f.decks.length > 0) {
-          for (const d of f.decks) {
-            if (!visitedIds.has(d.id) && (!typeFilter || d.type === typeFilter)) {
-              visitedIds.add(d.id);
+          for (const rawD of f.decks) {
+            if (!rawD || !rawD.id || visitedIds.has(rawD.id)) continue;
+            const masterDeck = deckMasterMap.get(rawD.id);
+            const fullDeck = masterDeck
+              ? mergeDecksSafely([rawD], [masterDeck])[0]
+              : normalizeDeckSafe(rawD);
+
+            if (matchesFilter(fullDeck)) {
+              visitedIds.add(fullDeck.id);
               collected.push({
-                ...d,
+                ...fullDeck,
                 folderName: currentPath,
                 folderId: f.id,
                 folderColor: f.color,
@@ -977,33 +1661,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     traverse(folders);
 
-    // 2. Also check user-scoped custom decks
-    try {
-      const userCustomKey = `medlearn_custom_decks_${user.id}`;
-      let userCustomStr = localStorage.getItem(userCustomKey);
-      if (!userCustomStr && (user.id === "user_tuan_le_primary" || user.email?.toLowerCase() === "leanhtuan812006@gmail.com")) {
-        for (const aliasId of ["user_1787990889812", "user_1788359970116", "user_1788455279250"]) {
-          const aliasStr = localStorage.getItem(`medlearn_custom_decks_${aliasId}`);
-          if (aliasStr) {
-            userCustomStr = aliasStr;
-            localStorage.setItem(userCustomKey, aliasStr);
-            break;
-          }
-        }
+    // 2. Append any remaining decks in deckMasterMap not yet visited
+    for (const d of deckMasterMap.values()) {
+      if (!visitedIds.has(d.id) && matchesFilter(d)) {
+        visitedIds.add(d.id);
+        collected.push({
+          ...d,
+          folderName: d.id.startsWith("shared_deck_")
+            ? "📥 Tài Liệu Được Chia Sẻ"
+            : "📚 Ngân Hàng Bộ Đề Của Tôi",
+        });
       }
-      if (userCustomStr) {
-        const list: Deck[] = JSON.parse(userCustomStr);
-        for (const d of list) {
-          if (!visitedIds.has(d.id) && (!typeFilter || d.type === typeFilter)) {
-            visitedIds.add(d.id);
-            collected.push({
-              ...d,
-              folderName: "Thư Mục Gốc",
-            });
-          }
-        }
-      }
-    } catch (e) {}
+    }
 
     // 3. If demo user and empty, fallback to demo decks
     if (collected.length === 0 && user.isDemo) {
@@ -1050,64 +1719,86 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { success: false, error: "Tài khoản Mẫu ở chế độ Chỉ Xem, không thể tạo hoặc thêm bộ đề mới!" };
     }
 
-    // 1. Save to User's Scoped Custom Decks (with deduplication)
+    const normalizedDeck = normalizeDeckSafe(deck);
+
+    // 1. Save to User's Scoped Custom Decks (with safe merge)
     try {
       const userCustomKey = `medlearn_custom_decks_${user.id}`;
-      const stored = localStorage.getItem(userCustomKey);
-      const list: Deck[] = stored ? JSON.parse(stored) : [];
-      const existingIdx = list.findIndex((d) => d.id === deck.id);
-      if (existingIdx !== -1) {
-        list[existingIdx] = deck;
-      } else {
-        list.unshift(deck);
-      }
-      localStorage.setItem(userCustomKey, JSON.stringify(list));
+      const existingDecks = getRawUserCustomDecks();
+      const mergedList = mergeDecksSafely(existingDecks, [normalizedDeck]);
+      memoryDecksByUser.set(user.id, mergedList);
+      safeSetLocalStorage(userCustomKey, JSON.stringify(mergedList), user.id);
     } catch (e) {}
 
     // 2. Attach to Destination Folder in User's Folder Tree
     const currentFolders = getUserFolders();
     if (targetFolderId === "CREATE_NEW") {
-      const newFolder: FolderNode = {
-        id: `folder_${Date.now()}`,
-        name: newFolderName || "Thư Mục Mới",
-        description: `Thư mục môn học ${deck.specialty}`,
-        color: deck.type === "MCQ" ? "#0284c7" : "#8b5cf6",
-        icon: "Folder",
-        decks: [deck],
-        children: [],
-        createdAt: new Date().toLocaleDateString("vi-VN"),
-      };
+      // Check if a folder with newFolderName already exists at the same level
+      const existingSameNameIdx =
+        (!parentFolderId || parentFolderId === "ROOT")
+          ? currentFolders.findIndex(
+              (f) =>
+                newFolderName &&
+                f.name.trim().toLowerCase() === newFolderName.trim().toLowerCase()
+            )
+          : -1;
 
-      if (parentFolderId && parentFolderId !== "ROOT") {
-        function insertIntoParent(nodes: FolderNode[]): FolderNode[] {
-          return nodes.map((f) => {
-            if (f.id === parentFolderId) {
-              return {
-                ...f,
-                children: [newFolder, ...(f.children || [])],
-              };
-            }
-            if (f.children && f.children.length > 0) {
-              return {
-                ...f,
-                children: insertIntoParent(f.children),
-              };
-            }
-            return f;
-          });
-        }
-        const updated = insertIntoParent(currentFolders);
+      if (existingSameNameIdx !== -1) {
+        const updated = [...currentFolders];
+        updated[existingSameNameIdx] = {
+          ...updated[existingSameNameIdx],
+          decks: mergeDecksSafely([normalizedDeck], updated[existingSameNameIdx].decks || []),
+        };
         saveUserFolders(updated);
       } else {
-        saveUserFolders([newFolder, ...currentFolders]);
+        const newFolder: FolderNode = {
+          id:
+            newFolderName === "📥 Tài Liệu Được Chia Sẻ" ||
+            newFolderName === "Thư Mục Được Chia Sẻ"
+              ? "folder_shared_inbox"
+              : `folder_${Date.now()}`,
+          name: newFolderName || "Thư Mục Mới",
+          description: `Thư mục môn học ${normalizedDeck.specialty}`,
+          color: normalizedDeck.type === "MCQ" ? "#0284c7" : "#8b5cf6",
+          icon: "Folder",
+          decks: [normalizedDeck],
+          children: [],
+          createdAt: new Date().toLocaleDateString("vi-VN"),
+        };
+
+        if (parentFolderId && parentFolderId !== "ROOT") {
+          function insertIntoParent(nodes: FolderNode[]): FolderNode[] {
+            return nodes.map((f) => {
+              if (f.id === parentFolderId) {
+                return {
+                  ...f,
+                  children: [newFolder, ...(f.children || [])],
+                };
+              }
+              if (f.children && f.children.length > 0) {
+                return {
+                  ...f,
+                  children: insertIntoParent(f.children),
+                };
+              }
+              return f;
+            });
+          }
+          const updated = insertIntoParent(currentFolders);
+          saveUserFolders(updated);
+        } else {
+          saveUserFolders([newFolder, ...currentFolders]);
+        }
       }
     } else {
+      let folderFound = false;
       function addDeckToTree(nodes: FolderNode[]): FolderNode[] {
         return nodes.map((f) => {
           if (f.id === targetFolderId) {
+            folderFound = true;
             return {
               ...f,
-              decks: [deck, ...(f.decks || [])],
+              decks: mergeDecksSafely([normalizedDeck], f.decks || []),
             };
           }
           if (f.children && f.children.length > 0) {
@@ -1120,7 +1811,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         });
       }
       const updated = addDeckToTree(currentFolders);
-      saveUserFolders(updated);
+      if (!folderFound) {
+        // Fallback if targetFolderId wasn't found
+        saveUserFolders([
+          {
+            id: `folder_${Date.now()}`,
+            name: newFolderName || "Thư Mục Học Tập",
+            color: "#0284c7",
+            icon: "Folder",
+            decks: [normalizedDeck],
+            children: [],
+            createdAt: new Date().toLocaleDateString("vi-VN"),
+          },
+          ...currentFolders,
+        ]);
+      } else {
+        saveUserFolders(updated);
+      }
     }
 
     return { success: true };
@@ -1133,7 +1840,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return { success: false, error: "Tài khoản Mẫu ở chế độ Chỉ Xem, không thể xóa bộ đề!" };
     }
 
-    // 1. Remove from User's Folders
     const currentFolders = getUserFolders();
     const removeDeckFromHierarchy = (nodes: FolderNode[]): FolderNode[] => {
       return nodes.map((f) => ({
@@ -1144,21 +1850,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
     const updatedFolders = removeDeckFromHierarchy(currentFolders);
     const folderKey = `medlearn_folders_${user.id}`;
-    localStorage.setItem(folderKey, JSON.stringify(updatedFolders));
+    memoryFoldersByUser.set(user.id, updatedFolders);
+    safeSetLocalStorage(folderKey, JSON.stringify(stripFolderTreeForCompactStorage(updatedFolders)), user.id);
 
-    // 2. Remove from User's Scoped Custom Decks
     let updatedDecks: Deck[] = [];
     try {
       const userCustomKey = `medlearn_custom_decks_${user.id}`;
-      const stored = localStorage.getItem(userCustomKey);
-      if (stored) {
-        const list: Deck[] = JSON.parse(stored);
-        updatedDecks = list.filter((d) => d.id !== deckId);
-        localStorage.setItem(userCustomKey, JSON.stringify(updatedDecks));
-      }
+      const existing = getRawUserCustomDecks();
+      updatedDecks = existing.filter((d) => d.id !== deckId);
+      memoryDecksByUser.set(user.id, updatedDecks);
+      safeSetLocalStorage(userCustomKey, JSON.stringify(updatedDecks), user.id);
     } catch (e) {}
 
-    // Explicitly sync deletion to cloud
     try {
       fetch("/api/cloud-sync/user-data", {
         method: "POST",
@@ -1166,7 +1869,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         body: JSON.stringify({
           userId: user.id,
           email: user.email,
-          folders: updatedFolders,
+          username: user.username,
+          folders: stripFolderTreeForCompactStorage(updatedFolders),
           decks: updatedDecks,
           isFullReplace: true,
         }),
@@ -1195,27 +1899,62 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let foundFolderName = "Cây Thư Mục";
     const currentFolders = getUserFolders();
 
-    // 1. Update inside User's Folder Tree
+    // First update in custom decks
+    try {
+      const userCustomKey = `medlearn_custom_decks_${user.id}`;
+      const list = getRawUserCustomDecks();
+      const updatedList = list.map((d) => {
+        if (d.id === deckId) {
+          const updatedQuestions =
+            newQuestions && newQuestions.length > 0
+              ? [...(d.questions || []), ...newQuestions]
+              : d.questions;
+          const updatedCards =
+            newFlashcards && newFlashcards.length > 0
+              ? [...(d.flashcards || []), ...newFlashcards]
+              : d.flashcards;
+          const newCount =
+            d.type === "MCQ" ? updatedQuestions?.length || 0 : updatedCards?.length || 0;
+
+          const modified: Deck = normalizeDeckSafe({
+            ...d,
+            questions: updatedQuestions,
+            flashcards: updatedCards,
+            itemCount: newCount,
+            updatedAt: new Date().toISOString().split("T")[0],
+          });
+          foundDeck = modified;
+          return modified;
+        }
+        return d;
+      });
+      localStorage.setItem(userCustomKey, JSON.stringify(updatedList));
+    } catch (e) {}
+
+    // Update inside User's Folder Tree
     const updateInTree = (nodes: FolderNode[], pathPrefix = ""): FolderNode[] => {
       return nodes.map((f) => {
         const currentPath = pathPrefix ? `${pathPrefix} / ${f.name}` : f.name;
         const updatedDecks = (f.decks || []).map((d) => {
           if (d.id === deckId) {
-            const updatedQuestions = newQuestions && newQuestions.length > 0
-              ? [...(d.questions || []), ...newQuestions]
-              : d.questions;
-            const updatedCards = newFlashcards && newFlashcards.length > 0
-              ? [...(d.flashcards || []), ...newFlashcards]
-              : d.flashcards;
-            const newCount = d.type === "MCQ" ? (updatedQuestions?.length || 0) : (updatedCards?.length || 0);
+            const updatedQuestions =
+              newQuestions && newQuestions.length > 0
+                ? [...(d.questions || []), ...newQuestions]
+                : d.questions;
+            const updatedCards =
+              newFlashcards && newFlashcards.length > 0
+                ? [...(d.flashcards || []), ...newFlashcards]
+                : d.flashcards;
+            const newCount =
+              d.type === "MCQ" ? updatedQuestions?.length || 0 : updatedCards?.length || 0;
 
-            const modified: Deck = {
+            const modified: Deck = normalizeDeckSafe({
               ...d,
               questions: updatedQuestions,
               flashcards: updatedCards,
               itemCount: newCount,
               updatedAt: new Date().toISOString().split("T")[0],
-            };
+            });
             foundDeck = modified;
             foundFolderName = currentPath;
             return modified;
@@ -1233,38 +1972,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const updatedFolders = updateInTree(currentFolders);
     saveUserFolders(updatedFolders);
-
-    // 2. Also update in User's Scoped Custom Decks
-    try {
-      const userCustomKey = `medlearn_custom_decks_${user.id}`;
-      const stored = localStorage.getItem(userCustomKey);
-      if (stored) {
-        const list: Deck[] = JSON.parse(stored);
-        const updatedList = list.map((d) => {
-          if (d.id === deckId) {
-            const updatedQuestions = newQuestions && newQuestions.length > 0
-              ? [...(d.questions || []), ...newQuestions]
-              : d.questions;
-            const updatedCards = newFlashcards && newFlashcards.length > 0
-              ? [...(d.flashcards || []), ...newFlashcards]
-              : d.flashcards;
-            const newCount = d.type === "MCQ" ? (updatedQuestions?.length || 0) : (updatedCards?.length || 0);
-
-            const modified: Deck = {
-              ...d,
-              questions: updatedQuestions,
-              flashcards: updatedCards,
-              itemCount: newCount,
-              updatedAt: new Date().toISOString().split("T")[0],
-            };
-            if (!foundDeck) foundDeck = modified;
-            return modified;
-          }
-          return d;
-        });
-        localStorage.setItem(userCustomKey, JSON.stringify(updatedList));
-      }
-    } catch (e) {}
 
     if (!foundDeck) {
       return { success: false, error: "Không tìm thấy bộ đề trong hệ thống!" };
@@ -1286,7 +1993,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let foundDeck: Deck | null = null;
     const currentFolders = getUserFolders();
 
-    // 1. Update in User's Folder Tree
+    try {
+      const userCustomKey = `medlearn_custom_decks_${user.id}`;
+      const list = getRawUserCustomDecks();
+      const updatedList = list.map((d) => {
+        if (d.id === deckId) {
+          const modified: Deck = {
+            ...d,
+            ...(updates.title?.trim() ? { title: updates.title.trim() } : {}),
+            ...(updates.specialty?.trim() ? { specialty: updates.specialty.trim() } : {}),
+            ...(updates.description !== undefined ? { description: updates.description.trim() } : {}),
+            updatedAt: new Date().toISOString().split("T")[0],
+          };
+          foundDeck = modified;
+          return modified;
+        }
+        return d;
+      });
+      localStorage.setItem(userCustomKey, JSON.stringify(updatedList));
+    } catch (e) {}
+
     const updateInTree = (nodes: FolderNode[]): FolderNode[] => {
       return nodes.map((f) => {
         const updatedDecks = (f.decks || []).map((d) => {
@@ -1315,30 +2041,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const updatedFolders = updateInTree(currentFolders);
     saveUserFolders(updatedFolders);
 
-    // 2. Also update in User's Scoped Custom Decks
-    try {
-      const userCustomKey = `medlearn_custom_decks_${user.id}`;
-      const stored = localStorage.getItem(userCustomKey);
-      if (stored) {
-        const list: Deck[] = JSON.parse(stored);
-        const updatedList = list.map((d) => {
-          if (d.id === deckId) {
-            const modified: Deck = {
-              ...d,
-              ...(updates.title?.trim() ? { title: updates.title.trim() } : {}),
-              ...(updates.specialty?.trim() ? { specialty: updates.specialty.trim() } : {}),
-              ...(updates.description !== undefined ? { description: updates.description.trim() } : {}),
-              updatedAt: new Date().toISOString().split("T")[0],
-            };
-            if (!foundDeck) foundDeck = modified;
-            return modified;
-          }
-          return d;
-        });
-        localStorage.setItem(userCustomKey, JSON.stringify(updatedList));
-      }
-    } catch (e) {}
-
     if (!foundDeck) {
       return { success: false, error: "Không tìm thấy bộ đề để cập nhật!" };
     }
@@ -1346,7 +2048,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return { success: true, updatedDeck: foundDeck };
   };
 
-  // FOLDER & DECK SHARING (Cloud Synchronized)
+  // FOLDER & DECK SHARING (Authoritative Cloud Delivery + Full Content Hydration)
   const sendShareRequest = async (
     item: FolderNode | Deck,
     target: string,
@@ -1358,67 +2060,106 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { success: false, error: "Tài khoản Mẫu ở chế độ Chỉ Xem, không thể chia sẻ tài liệu!" };
       }
 
-      const cleanTarget = target.toLowerCase().trim();
-      let usersList = getStoredUsers();
-      let targetUserObj = usersList.find(
-        (u) =>
-          u.email?.toLowerCase().trim() === cleanTarget ||
-          u.username?.toLowerCase().trim() === cleanTarget
-      );
-
-      // If not in local, check cloud database
-      if (!targetUserObj) {
-        try {
-          const res = await fetch(
-            `/api/cloud-sync/users?identity=${encodeURIComponent(cleanTarget)}`,
-            { cache: "no-store" }
-          );
-          if (res.ok) {
-            const data = await res.json();
-            if (data.success && data.users) {
-              const cloudUsers: any[] = data.users;
-              targetUserObj = cloudUsers.find(
-                (u: any) =>
-                  u.email?.toLowerCase().trim() === cleanTarget ||
-                  u.username?.toLowerCase().trim() === cleanTarget
-              );
-              if (targetUserObj) {
-                // Merge into local
-                const merged = [...usersList, targetUserObj];
-                try { localStorage.setItem("medlearn_users", JSON.stringify(merged)); } catch (e) {}
-              }
-            }
-          }
-        } catch (fetchErr) {}
+      const cleanTarget = target.toLowerCase().trim().replace(/^@/, "");
+      if (!cleanTarget) {
+        return { success: false, error: "Vui lòng nhập Email hoặc Tên đăng nhập người nhận!" };
       }
 
-      // Fallback: full sync
-      if (!targetUserObj) {
-        usersList = await syncUsersWithCloud();
-        targetUserObj = usersList.find(
-          (u) =>
-            u.email?.toLowerCase().trim() === cleanTarget ||
-            u.username?.toLowerCase().trim() === cleanTarget
+      // 1. Query live Cloud users for recipient ID/email/username (with flexible matching & server fallback)
+      const cleanTargetPlain = stripVietnameseAccentsClient(cleanTarget);
+      let usersList = await syncUsersWithCloud();
+      let targetUserObj = usersList.find((u) => {
+        if (!u) return false;
+        const uEmail = u.email?.toLowerCase().trim();
+        const uEmailPrefix = uEmail ? uEmail.split("@")[0] : "";
+        const uUser = u.username?.toLowerCase().trim().replace(/^@/, "");
+        const uName = u.name?.toLowerCase().trim();
+        const uNamePlain = stripVietnameseAccentsClient(u.name || "");
+        return (
+          uEmail === cleanTarget ||
+          uUser === cleanTarget ||
+          (uEmailPrefix && uEmailPrefix === cleanTarget) ||
+          uName === cleanTarget ||
+          (uNamePlain && uNamePlain === cleanTargetPlain) ||
+          u.id === target.trim()
         );
-      }
+      });
 
-      if (!targetUserObj) {
+      if (
+        targetUserObj &&
+        (targetUserObj.id === user.id ||
+          (targetUserObj.email &&
+            user.email &&
+            targetUserObj.email.toLowerCase().trim() === user.email.toLowerCase().trim()))
+      ) {
         return {
           success: false,
-          error: `Không tìm thấy người dùng "${target}" trong hệ thống! Vui lòng kiểm tra lại email hoặc tên đăng nhập.`,
+          error: "Bạn không thể tự chia sẻ tài liệu cho chính mình!",
         };
       }
-
-      if (targetUserObj.id === user.id) {
+      if (
+        !targetUserObj &&
+        (cleanTarget === user.email?.toLowerCase().trim() ||
+          cleanTarget === user.username?.toLowerCase().trim().replace(/^@/, ""))
+      ) {
         return {
           success: false,
           error: "Bạn không thể tự chia sẻ tài liệu cho chính mình!",
         };
       }
 
+      // 2. Deeply hydrate the shared Deck or Folder with 100% of questions & flashcards before sending
+      const allMyDecks = getUserDecks();
+      const myDeckMap = new Map<string, Deck>();
+      for (const d of allMyDecks) {
+        if (d && d.id) {
+          myDeckMap.set(d.id, normalizeDeckSafe(d));
+          const strippedId = String(d.id).replace(/^shared_deck_/, "");
+          if (!myDeckMap.has(strippedId)) myDeckMap.set(strippedId, normalizeDeckSafe(d));
+        }
+      }
+
       const isDeck = itemType === "DECK";
-      const folderItem = !isDeck ? (item as FolderNode) : undefined;
-      const deckItem = isDeck ? (item as Deck) : undefined;
+      let folderItem: FolderNode | undefined = undefined;
+      let deckItem: Deck | undefined = undefined;
+
+      if (isDeck) {
+        const rawDeck = item as Deck;
+        const fromMap =
+          myDeckMap.get(rawDeck.id) ||
+          myDeckMap.get(String(rawDeck.id).replace(/^shared_deck_/, ""));
+        deckItem = fromMap
+          ? mergeDecksSafely([rawDeck], [fromMap])[0]
+          : normalizeDeckSafe(rawDeck);
+      } else {
+        const rawFolder = item as FolderNode;
+        const hydrateFolderRecursive = (node: FolderNode): FolderNode => {
+          const hydratedDecks = Array.isArray(node.decks)
+            ? node.decks.map((d) => {
+                const fromMap =
+                  myDeckMap.get(d.id) ||
+                  myDeckMap.get(String(d.id).replace(/^shared_deck_/, ""));
+                return fromMap ? mergeDecksSafely([d], [fromMap])[0] : normalizeDeckSafe(d);
+              })
+            : [];
+          const hydratedChildren = Array.isArray(node.children)
+            ? node.children.map((c) => hydrateFolderRecursive(c))
+            : [];
+          return {
+            ...node,
+            decks: hydratedDecks,
+            children: hydratedChildren,
+          };
+        };
+        folderItem = hydrateFolderRecursive(rawFolder);
+      }
+
+      const resolvedRecipientEmail = targetUserObj?.email?.toLowerCase().trim() || (cleanTarget.includes("@") ? cleanTarget : undefined);
+      const resolvedRecipientUsername = targetUserObj?.username?.toLowerCase().trim() || (!cleanTarget.includes("@") ? cleanTarget : undefined);
+      const resolvedIdentity =
+        resolvedRecipientEmail ||
+        resolvedRecipientUsername ||
+        cleanTarget;
 
       const newRequest: FolderShareRequest = {
         id: `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1432,26 +2173,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         ownerName: user.name,
         ownerEmail: user.email,
         ownerSchool: user.medicalSchool,
-        // Store BOTH email and username of recipient for matching
-        recipientIdentity: targetUserObj.email?.toLowerCase().trim() || targetUserObj.username?.toLowerCase().trim(),
-        recipientEmail: targetUserObj.email?.toLowerCase().trim(),
-        recipientUsername: targetUserObj.username?.toLowerCase().trim(),
-        targetUsernameOrEmail: targetUserObj.email?.toLowerCase().trim() || targetUserObj.username?.toLowerCase().trim(),
-        recipientId: targetUserObj.id,
+        recipientIdentity: resolvedIdentity,
+        recipientEmail: resolvedRecipientEmail,
+        recipientUsername: resolvedRecipientUsername,
+        targetUsernameOrEmail: resolvedIdentity,
+        recipientId: targetUserObj?.id,
         status: "PENDING",
         createdAt: new Date().toLocaleDateString("vi-VN"),
       };
 
-      // Push ONLY to Cloud Gist — do NOT add to sender's local shareRequests state
-      // so that the invitation only appears in the RECIPIENT's inbox
+      // 3. Send share request to Cloud Gist
+      // Server atomically hydrates from sender's cloud decks AND delivers directly into recipient's cloud folders/decks
       try {
         const res = await fetch("/api/cloud-sync/share-requests", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ shareRequest: newRequest }),
         });
-        if (!res.ok) {
-          return { success: false, error: "Không thể gửi lời mời lên đám mây, vui lòng thử lại!" };
+        const resData = await res.json().catch(() => ({}));
+        if (!res.ok || resData.success === false) {
+          return {
+            success: false,
+            error: resData.error || "Không thể gửi lời mời lên đám mây, vui lòng thử lại!",
+          };
         }
       } catch (err) {
         return { success: false, error: "Lỗi kết nối khi gửi lời mời chia sẻ!" };
@@ -1463,7 +2207,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-
   const respondShareRequest = async (
     requestId: string,
     accept: boolean,
@@ -1474,84 +2217,83 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (user.isDemo) {
         return { success: false, error: "Tài khoản Mẫu ở chế độ Chỉ Xem, không thể nhận tài liệu chia sẻ!" };
       }
-      const existingSharesStr = localStorage.getItem("medlearn_share_requests");
-      let list: FolderShareRequest[] = existingSharesStr
-        ? JSON.parse(existingSharesStr)
-        : [];
 
-      const reqIndex = list.findIndex((r) => r.id === requestId);
-      if (reqIndex === -1) return { success: false, error: "Yêu cầu không tồn tại!" };
+      const scopedKey = `medlearn_share_requests_${user.id}`;
+      let list: FolderShareRequest[] = [...(shareRequests || memorySharesByUser.get(user.id) || [])];
 
-      const req = list[reqIndex];
-      req.status = accept ? "ACCEPTED" : "REJECTED";
+      if (list.length === 0) {
+        const rawScoped =
+          localStorage.getItem(scopedKey) || localStorage.getItem("medlearn_share_requests");
+        if (rawScoped) {
+          try {
+            list = JSON.parse(rawScoped);
+          } catch (e) {}
+        }
+      }
+
+      let reqIndex = list.findIndex((r) => r.id === requestId);
+      if (reqIndex === -1) {
+        // Fetch fresh from cloud in case state wasn't synced yet
+        const freshReqs = await syncShareRequestsFromCloud(user);
+        if (freshReqs) {
+          list = freshReqs;
+          reqIndex = list.findIndex((r) => r.id === requestId);
+        }
+      }
+
+      if (reqIndex === -1) {
+        return { success: false, error: "Yêu cầu không tồn tại hoặc đã được xử lý!" };
+      }
+
+      const req = { ...list[reqIndex], status: (accept ? "ACCEPTED" : "REJECTED") as "ACCEPTED" | "REJECTED" };
       list[reqIndex] = req;
 
-      localStorage.setItem("medlearn_share_requests", JSON.stringify(list));
+      memorySharesByUser.set(user.id, list);
+      safeSetLocalStorage(scopedKey, JSON.stringify(list.map(stripShareRequestForCompactStorage)), user.id);
       setShareRequests(list);
 
-      // Push update status to Cloud Gist
+      // Update status on Cloud Gist FIRST (which also updates recipient's cloud folders/decks atomically)
       try {
-        fetch("/api/cloud-sync/share-requests", {
+        await fetch("/api/cloud-sync/share-requests", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ updateRequest: { id: requestId, status: req.status } }),
-        }).catch(() => {});
+        });
       } catch (e) {}
 
-      if (accept && user) {
-        const userFolders = getUserFolders();
-
-        if (req.itemType === "DECK" && req.deckData) {
-          // Add single shared deck to user's collection
-          const sharedDeckCopy: Deck = {
+      if (accept) {
+        // Integrate accepted item into local folders & decks using deterministic IDs (zero duplication)
+        if (req.itemType === "DECK" && req.deckData && targetFolderId) {
+          const baseDeckId = String(req.deckData.id).replace(/^shared_deck_/, "");
+          const sharedDeckId = `shared_deck_${baseDeckId}`;
+          const baseTitle = String(req.deckData.title || "Bộ Đề Chia Sẻ").replace(/\s*\(Từ [^)]+\)\s*$/, "");
+          const sharedDeckCopy: Deck = normalizeDeckSafe({
             ...req.deckData,
-            id: `shared_deck_${Date.now()}`,
-            title: `${req.deckData.title} (Từ ${req.ownerName})`,
+            id: sharedDeckId,
+            title: `${baseTitle} (Từ ${req.ownerName})`,
             updatedAt: new Date().toISOString().split("T")[0],
-          };
-
-          saveUserDeck(
-            sharedDeckCopy,
-            targetFolderId || (userFolders.length > 0 ? userFolders[0].id : "CREATE_NEW"),
-            "Thư Mục Được Chia Sẻ"
-          );
-        } else if (req.folderData) {
-          // Add whole folder
-          const sharedFolderCopy: FolderNode = {
-            ...req.folderData,
-            id: `shared_folder_${Date.now()}`,
-            name: `${req.folderData.name} (Từ ${req.ownerName})`,
-            isShared: true,
-            sharedBy: req.ownerName,
-          };
-
-          const updatedFolders = [sharedFolderCopy, ...userFolders];
-          saveUserFolders(updatedFolders);
-
-          // Extract all decks from shared folder into user's custom decks
-          const customKey = `medlearn_custom_decks_${user.id}`;
-          const currentCustomDecks: Deck[] = localStorage.getItem(customKey)
-            ? JSON.parse(localStorage.getItem(customKey)!)
-            : [];
-
-          const extractDecks = (nodes: FolderNode[]): Deck[] => {
-            let res: Deck[] = [];
-            for (const n of nodes) {
-              if (n.decks) res.push(...n.decks);
-              if (n.children) res.push(...extractDecks(n.children));
-            }
-            return res;
-          };
-
-          const decksInSharedFolder = extractDecks([sharedFolderCopy]);
-          const newDecksList = mergeDecksSafely(decksInSharedFolder, currentCustomDecks);
-          localStorage.setItem(customKey, JSON.stringify(newDecksList));
-          pushUserDecksAndFoldersToCloud(user.id);
+          });
+          saveUserDeck(sharedDeckCopy, targetFolderId, "📥 Tài Liệu Được Chia Sẻ");
+        } else {
+          integrateShareRequestsIntoLocalData(user.id, [req]);
         }
-
-        if (typeof window !== "undefined") {
-          window.dispatchEvent(new CustomEvent("medlearn_data_synced", { detail: { userId: user.id } }));
+        // Pull authoritative hydrated folders & decks from Cloud immediately
+        await syncUserDataFromCloud(user.id, user.email, user.username);
+      } else {
+        // Rejected: remove shared item from local library if it was auto-delivered
+        if (req.itemType === "DECK" && req.deckData?.id) {
+          const baseDeckId = String(req.deckData.id).replace(/^shared_deck_/, "");
+          deleteUserDeck(`shared_deck_${baseDeckId}`);
+        } else if (req.folderData?.id || req.folderId) {
+          const baseFolderId = String(req.folderData?.id || req.folderId).replace(/^shared_folder_/, "");
+          const sharedFolderId = `shared_folder_${baseFolderId}`;
+          const currentFolders = getUserFolders().filter((f) => f.id !== sharedFolderId);
+          saveUserFolders(currentFolders);
         }
+      }
+
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("medlearn_data_synced", { detail: { userId: user.id } }));
       }
 
       return { success: true };

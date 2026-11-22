@@ -51,6 +51,25 @@ export const ShareItemModal: React.FC<ShareItemModalProps> = ({
       setIsSubmitting(false);
 
       // Load registered users: cloud first, fallback to localStorage
+      const filterAndDedupeUsers = (rawUsers: any[]) => {
+        const seen = new Set<string>();
+        const result: Array<{ name: string; username?: string; email: string }> = [];
+        for (const u of rawUsers || []) {
+          if (!u || u.isDemo || u.id === "user_demo_guest") continue;
+          if (u.id === user?.id) continue;
+          if (u.email && user?.email && u.email.toLowerCase().trim() === user.email.toLowerCase().trim()) continue;
+          const key = (u.email || u.username || u.id || "").toLowerCase().trim();
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          result.push({
+            name: u.name || u.username || "Thành viên",
+            username: u.username,
+            email: u.email || "",
+          });
+        }
+        return result.slice(0, 8);
+      };
+
       const loadUsers = async () => {
         try {
           // Try cloud first
@@ -58,11 +77,7 @@ export const ShareItemModal: React.FC<ShareItemModalProps> = ({
           if (res.ok) {
             const data = await res.json();
             if (data.success && Array.isArray(data.users)) {
-              const filtered = data.users
-                .filter((u: any) => u.id !== user?.id && (u.email || u.username))
-                .slice(0, 5);
-              setSuggestedUsers(filtered);
-              // Also merge into localStorage for offline use
+              setSuggestedUsers(filterAndDedupeUsers(data.users));
               try { localStorage.setItem("medlearn_users", JSON.stringify(data.users)); } catch (e) {}
               return;
             }
@@ -73,10 +88,7 @@ export const ShareItemModal: React.FC<ShareItemModalProps> = ({
           const storedStr = localStorage.getItem("medlearn_users");
           if (storedStr) {
             const list = JSON.parse(storedStr);
-            const filtered = list
-              .filter((u: any) => u.id !== user?.id && (u.email || u.username))
-              .slice(0, 5);
-            setSuggestedUsers(filtered);
+            setSuggestedUsers(filterAndDedupeUsers(list));
           }
         } catch (e) {}
       };
@@ -128,6 +140,28 @@ export const ShareItemModal: React.FC<ShareItemModalProps> = ({
   const itemName = itemType === "FOLDER" ? folder?.name : deck?.title;
   const isMCQ = itemType === "DECK" && deck?.type === "MCQ";
 
+  // Count total decks and total questions/flashcards recursively for folders
+  const countFolderStats = (node?: FolderNode | null): { deckCount: number; itemCount: number } => {
+    if (!node) return { deckCount: 0, itemCount: 0 };
+    let deckCount = (node.decks || []).length;
+    let itemCount = (node.decks || []).reduce(
+      (sum, d) => sum + ((d.questions?.length || 0) + (d.flashcards?.length || 0) || d.itemCount || 0),
+      0
+    );
+    for (const child of node.children || []) {
+      const sub = countFolderStats(child);
+      deckCount += sub.deckCount;
+      itemCount += sub.itemCount;
+    }
+    return { deckCount, itemCount };
+  };
+
+  const folderStats = itemType === "FOLDER" ? countFolderStats(folder) : { deckCount: 0, itemCount: 0 };
+  const deckItemCount =
+    itemType === "DECK"
+      ? (deck?.questions?.length || 0) + (deck?.flashcards?.length || 0) || deck?.itemCount || 0
+      : 0;
+
   const handleSendShare = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanTarget = targetUser.trim();
@@ -150,12 +184,12 @@ export const ShareItemModal: React.FC<ShareItemModalProps> = ({
       if (res.success) {
         setFeedback({
           success: true,
-          message: `Đã gửi thành công lời mời chia sẻ "${itemName}" tới @${cleanTarget}!`,
+          message: `Đã chia sẻ và đồng bộ trực tiếp "${itemName}" tới thư viện của @${cleanTarget.replace(/^@/, "")}!`,
         });
         if (onSuccess) onSuccess();
         setTimeout(() => {
           onClose();
-        }, 2200);
+        }, 2000);
       } else {
         setFeedback({
           success: false,
@@ -222,8 +256,8 @@ export const ShareItemModal: React.FC<ShareItemModalProps> = ({
             <h4 className="font-bold text-sm text-foreground truncate">{itemName}</h4>
             <p className="text-[11px] text-muted-foreground truncate">
               {itemType === "FOLDER"
-                ? `Thư mục bao gồm ${(folder?.decks || []).length} bộ đề`
-                : `${deck?.specialty || "Y Khoa"} • ${deck?.itemCount || 0} câu / thẻ`}
+                ? `Thư mục gồm ${folderStats.deckCount} bộ đề • ${folderStats.itemCount} câu hỏi / thẻ`
+                : `${deck?.specialty || "Y Khoa"} • ${deckItemCount} câu hỏi / thẻ`}
             </p>
           </div>
         </div>

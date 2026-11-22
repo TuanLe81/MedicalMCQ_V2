@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import Link from "next/link";
 import { FolderShareRequest } from "@/types";
 import { useAuth } from "@/lib/auth-context";
 import {
@@ -12,8 +13,7 @@ import {
   Layers,
   FileQuestion,
   Clock,
-  Sparkles,
-  AlertCircle,
+  ArrowRight,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -29,7 +29,6 @@ export function ShareRequestsModal({
   onAccepted,
 }: ShareRequestsModalProps) {
   const {
-    user,
     shareRequests,
     respondShareRequest,
     refreshShareRequests,
@@ -59,8 +58,8 @@ export function ShareRequestsModal({
         setFeedback({
           id: requestId,
           message: accept
-            ? "Đã chấp nhận và lưu tài liệu vào thư viện của bạn!"
-            : "Đã từ chối lời mời chia sẻ.",
+            ? "Đã xác nhận và lưu tài liệu vào thư viện của bạn!"
+            : "Đã từ chối và gỡ lời mời chia sẻ.",
           success: true,
         });
         if (accept && onAccepted) {
@@ -82,6 +81,18 @@ export function ShareRequestsModal({
     } finally {
       setProcessingId(null);
     }
+  };
+
+  const getDestinationHref = (req: FolderShareRequest) => {
+    const isDeckReq = req.itemType === "DECK" || (!req.folderData && Boolean(req.deckData));
+    if (isDeckReq && req.deckData?.id) {
+      const baseId = String(req.deckData.id).replace(/^shared_deck_/, "");
+      const sharedId = `shared_deck_${baseId}`;
+      return req.deckData.type === "FLASHCARD"
+        ? `/flashcards/${sharedId}`
+        : `/quiz/${sharedId}`;
+    }
+    return "/folders";
   };
 
   const pendingRequests = (shareRequests || []).filter((r) => r.status === "PENDING");
@@ -108,7 +119,7 @@ export function ShareRequestsModal({
                 )}
               </div>
               <p className="text-[11px] text-muted-foreground">
-                Tài liệu, thư mục và bộ đề được gửi từ các đồng nghiệp & bạn học Y khoa
+                Tài liệu, thư mục và bộ đề được đồng bộ trực tiếp từ các đồng nghiệp &amp; bạn học Y khoa
               </p>
             </div>
           </div>
@@ -144,7 +155,7 @@ export function ShareRequestsModal({
               <div className="space-y-1">
                 <p className="font-bold text-foreground text-sm">Chưa có lời mời chia sẻ nào</p>
                 <p className="text-[11px] max-w-sm mx-auto opacity-80 leading-relaxed">
-                  Khi đồng nghiệp hoặc bạn cùng lớp chia sẻ bộ đề MCQ, Flashcard hoặc thư mục môn học, thông báo sẽ hiển thị trực tiếp tại đây theo thời gian thực.
+                  Khi đồng nghiệp hoặc bạn cùng lớp chia sẻ bộ đề MCQ, Flashcard hoặc thư mục môn học, tài liệu sẽ tự động hiển thị tại đây và trong thư mục <strong>📥 Tài Liệu Được Chia Sẻ</strong>.
                 </p>
               </div>
             </div>
@@ -152,10 +163,16 @@ export function ShareRequestsModal({
             <>
               {/* PENDING REQUESTS FIRST */}
               {pendingRequests.map((req) => {
-                const isDeckReq = req.itemType === "DECK";
-                const isMCQ = isDeckReq && req.deckData?.type === "MCQ";
+                const isDeckReq = req.itemType === "DECK" || (!req.folderData && Boolean(req.deckData));
+                const isMCQ = isDeckReq && req.deckData?.type !== "FLASHCARD";
                 const isProcessing = processingId === req.id;
                 const feedbackItem = feedback?.id === req.id ? feedback : null;
+                const itemTotalCount = isDeckReq
+                  ? req.deckData?.questions?.length ||
+                    req.deckData?.flashcards?.length ||
+                    req.deckData?.itemCount ||
+                    0
+                  : (req.folderData?.decks || []).length;
 
                 return (
                   <div
@@ -188,11 +205,9 @@ export function ShareRequestsModal({
                             <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300">
                               {isDeckReq ? `Bộ đề ${req.deckData?.type || "MCQ"}` : "Thư mục đầy đủ"}
                             </span>
-                            {req.deckData && (
-                              <span className="text-[10px] font-medium text-muted-foreground">
-                                • {req.deckData.questions?.length || req.deckData.flashcards?.length || req.deckData.itemCount || 0} mục
-                              </span>
-                            )}
+                            <span className="text-[10px] font-medium text-muted-foreground">
+                              • {itemTotalCount} {isDeckReq ? "câu/thẻ" : "bộ đề"}
+                            </span>
                           </div>
                           <p className="text-[11px] text-muted-foreground">
                             Người gửi: <strong className="text-foreground">{req.ownerName}</strong>
@@ -206,12 +221,12 @@ export function ShareRequestsModal({
                       </div>
 
                       <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800">
-                        Chờ Duyệt
+                        Mới Nhận
                       </span>
                     </div>
 
                     {/* Actions */}
-                    <div className="flex items-center justify-end gap-2 pt-2 border-t border-border/60">
+                    <div className="flex items-center justify-end gap-2 pt-2 border-t border-border/60 flex-wrap">
                       <button
                         type="button"
                         disabled={isProcessing}
@@ -227,7 +242,7 @@ export function ShareRequestsModal({
                         className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-all shadow-md shadow-emerald-600/20 active:scale-95 disabled:opacity-50 flex items-center gap-1.5"
                       >
                         <Check className="h-3.5 w-3.5" />
-                        <span>Chấp Nhận &amp; Thêm Vào Thư Viện</span>
+                        <span>Chấp Nhận &amp; Lưu Thư Viện</span>
                       </button>
                     </div>
 
@@ -249,33 +264,46 @@ export function ShareRequestsModal({
               {processedRequests.length > 0 && (
                 <div className="pt-2 space-y-2">
                   <div className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider px-1">
-                    Lịch sử lời mời trước đây
+                    Lịch sử tài liệu đã chia sẻ
                   </div>
                   {processedRequests.map((req) => {
                     const isAccepted = req.status === "ACCEPTED";
+                    const destHref = getDestinationHref(req);
                     return (
                       <div
                         key={req.id}
-                        className="p-3 rounded-2xl border border-border/80 bg-background/50 flex items-center justify-between text-xs"
+                        className="p-3 rounded-2xl border border-border/80 bg-background/50 flex items-center justify-between gap-2 text-xs"
                       >
-                        <div className="space-y-0.5">
-                          <span className="font-bold text-foreground">
+                        <div className="space-y-0.5 min-w-0">
+                          <span className="font-bold text-foreground truncate block">
                             {req.deckTitle || req.folderName}
                           </span>
                           <p className="text-[10px] text-muted-foreground">
                             Từ {req.ownerName} • {req.createdAt}
                           </p>
                         </div>
-                        <span
-                          className={cn(
-                            "px-2 py-0.5 rounded-full text-[10px] font-bold uppercase",
-                            isAccepted
-                              ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
-                              : "bg-muted text-muted-foreground"
+                        <div className="flex items-center gap-2 shrink-0">
+                          {isAccepted && (
+                            <Link
+                              href={destHref}
+                              onClick={onClose}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 font-bold text-[11px] hover:bg-sky-100 transition-colors"
+                            >
+                              <span>Mở học ngay</span>
+                              <ArrowRight className="h-3 w-3" />
+                            </Link>
                           )}
-                        >
-                          {isAccepted ? "Đã nhận" : "Đã từ chối"}
-                        </span>
+                          <span
+                            className={cn(
+                              "px-2 py-0.5 rounded-full text-[10px] font-bold uppercase",
+                              isAccepted
+                                ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                                : "bg-muted text-muted-foreground"
+                            )}
+                          >
+                            {isAccepted ? "Đã nhận" : "Đã từ chối"}
+                          </span>
+                        </div>
                       </div>
                     );
                   })}
@@ -288,7 +316,7 @@ export function ShareRequestsModal({
         {/* Footer */}
         <div className="flex items-center justify-between pt-2 border-t border-border/60 text-xs">
           <span className="text-[11px] text-muted-foreground">
-            Tự động cập nhật mỗi 15 giây
+            Tự động đồng bộ mỗi 10 giây
           </span>
           <button
             type="button"

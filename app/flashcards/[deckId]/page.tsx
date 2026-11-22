@@ -13,7 +13,7 @@ import { ArrowLeft, Stethoscope, Sparkles, Layers, FolderTree, PlusCircle, Plus,
 
 export default function FlashcardsPage() {
   const params = useParams();
-  const { user, getUserDecks } = useAuth();
+  const { user, getUserDecks, syncCloudData } = useAuth();
 
   const [deckTitle, setDeckTitle] = useState("Bộ Thẻ Flashcard 3D Y Khoa");
   const [currentDeck, setCurrentDeck] = useState<Deck | null>(null);
@@ -22,37 +22,79 @@ export default function FlashcardsPage() {
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    try {
-      const userDecks = getUserDecks("FLASHCARD");
-      const matched = userDecks.find((d) => d.id === params?.deckId);
+    let isMounted = true;
+    const targetId = String(params?.deckId || "");
+    const baseId = targetId.replace(/^shared_deck_/, "");
 
+    const findMatchingDeck = () => {
+      const allDecks = getUserDecks();
+      return allDecks.find(
+        (d) =>
+          d.id === targetId ||
+          d.id === `shared_deck_${baseId}` ||
+          d.id === baseId ||
+          d.originalDeckId === baseId
+      );
+    };
+
+    const loadDeck = async () => {
+      try {
+        let matched = findMatchingDeck();
+
+        if (!matched && user && !user.isDemo && targetId && targetId !== "deck_pharm_01") {
+          setIsLoading(true);
+          await syncCloudData();
+          matched = findMatchingDeck();
+        }
+
+        if (!isMounted) return;
+
+        if (matched && matched.flashcards && matched.flashcards.length > 0) {
+          setCurrentDeck(matched);
+          setDeckTitle(matched.title);
+          setCards(matched.flashcards);
+        } else if (user?.isDemo || targetId === "deck_pharm_01") {
+          const demoDeck: Deck = {
+            id: "deck_pharm_01",
+            title: "Flashcard Cơ Chế Thuốc Tim Mạch & Cấp Cứu (Demo)",
+            type: "FLASHCARD",
+            specialty: "Dược Lý Lâm Sàng",
+            description: "Bộ thẻ flashcard dược lý mẫu",
+            itemCount: MOCK_FLASHCARDS.length,
+            flashcards: MOCK_FLASHCARDS,
+            createdAt: "2026-08-01",
+            updatedAt: "2026-08-01",
+          };
+          setCurrentDeck(demoDeck);
+          setDeckTitle(demoDeck.title);
+          setCards(MOCK_FLASHCARDS);
+        } else {
+          setCards([]);
+        }
+      } catch (e) {
+        if (isMounted) setCards([]);
+      } finally {
+        if (isMounted) setIsLoading(false);
+      }
+    };
+
+    loadDeck();
+
+    const handleSync = () => {
+      const matched = findMatchingDeck();
       if (matched && matched.flashcards && matched.flashcards.length > 0) {
         setCurrentDeck(matched);
         setDeckTitle(matched.title);
         setCards(matched.flashcards);
-      } else if (user?.isDemo || params?.deckId === "deck_pharm_01") {
-        const demoDeck: Deck = {
-          id: "deck_pharm_01",
-          title: "Flashcard Cơ Chế Thuốc Tim Mạch & Cấp Cứu (Demo)",
-          type: "FLASHCARD",
-          specialty: "Dược Lý Lâm Sàng",
-          description: "Bộ thẻ flashcard dược lý mẫu",
-          itemCount: MOCK_FLASHCARDS.length,
-          flashcards: MOCK_FLASHCARDS,
-          createdAt: "2026-08-01",
-          updatedAt: "2026-08-01",
-        };
-        setCurrentDeck(demoDeck);
-        setDeckTitle(demoDeck.title);
-        setCards(MOCK_FLASHCARDS);
-      } else {
-        setCards([]);
+        setIsLoading(false);
       }
-    } catch (e) {
-      setCards([]);
-    } finally {
-      setIsLoading(false);
-    }
+    };
+
+    window.addEventListener("medlearn_data_synced", handleSync);
+    return () => {
+      isMounted = false;
+      window.removeEventListener("medlearn_data_synced", handleSync);
+    };
   }, [params?.deckId, user]);
 
   return (
