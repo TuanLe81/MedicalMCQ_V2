@@ -26,15 +26,19 @@ import {
   Rotate3D,
   Pencil,
   Share2,
+  Settings2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { EditDeckModal } from "@/components/deck/edit-deck-modal";
 import { ShareItemModal } from "@/components/deck/share-item-modal";
+import { SpecialtyManagerModal } from "@/components/deck/specialty-manager-modal";
 
 export default function FlashcardsIndexPage() {
-  const { user, getUserDecks, deleteUserDeck } = useAuth();
+  const { user, getUserDecks, deleteUserDeck, getUserSpecialties } = useAuth();
 
   const [decks, setDecks] = useState<DeckWithFolder[]>([]);
+  const [specialtyOptions, setSpecialtyOptions] = useState<string[]>(MEDICAL_SPECIALTIES);
+  const [showSpecialtyManager, setShowSpecialtyManager] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSpecialty, setSelectedSpecialty] = useState("Tất cả chuyên khoa");
   const [deckToDelete, setDeckToDelete] = useState<DeckWithFolder | null>(null);
@@ -45,12 +49,18 @@ export default function FlashcardsIndexPage() {
 
   const isDemoUser = user?.isDemo ?? false;
 
-  // Load all user-scoped Flashcard decks
+  // Load all user-scoped Flashcard decks & dynamic specialty options
   const loadAllFlashcardDecks = () => {
     setIsLoading(true);
     try {
       const list = getUserDecks("FLASHCARD");
       setDecks(list);
+
+      const specs = getUserSpecialties(true);
+      setSpecialtyOptions(specs);
+      setSelectedSpecialty((prev) =>
+        prev !== "Tất cả chuyên khoa" && !specs.includes(prev) ? "Tất cả chuyên khoa" : prev
+      );
     } catch (e) {
       setDecks([]);
     } finally {
@@ -209,19 +219,35 @@ export default function FlashcardsIndexPage() {
             />
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <Filter className="h-4 w-4 text-muted-foreground shrink-0 ml-1" />
             <select
               value={selectedSpecialty}
               onChange={(e) => setSelectedSpecialty(e.target.value)}
               className="px-3 py-2 rounded-xl border border-border bg-background text-xs font-bold text-foreground outline-none focus:ring-2 focus:ring-purple-500/50"
             >
-              {MEDICAL_SPECIALTIES.map((s) => (
+              {specialtyOptions.map((s) => (
                 <option key={s} value={s}>
                   {s}
                 </option>
               ))}
             </select>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (isDemoUser) {
+                  setShowDemoLockAlert(true);
+                  return;
+                }
+                setShowSpecialtyManager(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border bg-background hover:bg-muted text-xs font-bold text-purple-700 dark:text-purple-300 transition-colors"
+              title="Thêm, đổi tên hoặc xóa các mục chuyên khoa"
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              <span>Chuyên khoa</span>
+            </button>
           </div>
         </div>
 
@@ -484,6 +510,13 @@ export default function FlashcardsIndexPage() {
           onSuccess={() => {
             loadAllFlashcardDecks();
           }}
+        />
+
+        {/* SPECIALTY MANAGER MODAL */}
+        <SpecialtyManagerModal
+          isOpen={showSpecialtyManager}
+          onClose={() => setShowSpecialtyManager(false)}
+          onChanged={() => loadAllFlashcardDecks()}
         />
       </div>
     </AuthGuard>

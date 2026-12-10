@@ -27,15 +27,19 @@ import {
   Stethoscope,
   Pencil,
   Share2,
+  Settings2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { EditDeckModal } from "@/components/deck/edit-deck-modal";
 import { ShareItemModal } from "@/components/deck/share-item-modal";
+import { SpecialtyManagerModal } from "@/components/deck/specialty-manager-modal";
 
 export default function QuizIndexPage() {
-  const { user, getUserDecks, deleteUserDeck } = useAuth();
+  const { user, getUserDecks, deleteUserDeck, getUserSpecialties } = useAuth();
 
   const [decks, setDecks] = useState<DeckWithFolder[]>([]);
+  const [specialtyOptions, setSpecialtyOptions] = useState<string[]>(MEDICAL_SPECIALTIES);
+  const [showSpecialtyManager, setShowSpecialtyManager] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSpecialty, setSelectedSpecialty] = useState("Tất cả chuyên khoa");
   const [deckToDelete, setDeckToDelete] = useState<DeckWithFolder | null>(null);
@@ -47,12 +51,18 @@ export default function QuizIndexPage() {
 
   const isDemoUser = user?.isDemo ?? false;
 
-  // Load all user-scoped MCQ decks
+  // Load all user-scoped MCQ decks & dynamic specialty options
   const loadAllMCQDecks = () => {
     setIsLoading(true);
     try {
       const list = getUserDecks("MCQ");
       setDecks(list);
+
+      const specs = getUserSpecialties(true);
+      setSpecialtyOptions(specs);
+      setSelectedSpecialty((prev) =>
+        prev !== "Tất cả chuyên khoa" && !specs.includes(prev) ? "Tất cả chuyên khoa" : prev
+      );
 
       // Check for any paused progress sessions for these decks
       if (typeof window !== "undefined") {
@@ -232,19 +242,35 @@ export default function QuizIndexPage() {
             />
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <Filter className="h-4 w-4 text-muted-foreground shrink-0 ml-1" />
             <select
               value={selectedSpecialty}
               onChange={(e) => setSelectedSpecialty(e.target.value)}
               className="px-3 py-2 rounded-xl border border-border bg-background text-xs font-bold text-foreground outline-none focus:ring-2 focus:ring-sky-500/50"
             >
-              {MEDICAL_SPECIALTIES.map((s) => (
+              {specialtyOptions.map((s) => (
                 <option key={s} value={s}>
                   {s}
                 </option>
               ))}
             </select>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (isDemoUser) {
+                  setShowDemoLockAlert(true);
+                  return;
+                }
+                setShowSpecialtyManager(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border bg-background hover:bg-muted text-xs font-bold text-sky-700 dark:text-sky-300 transition-colors"
+              title="Thêm, đổi tên hoặc xóa các mục chuyên khoa"
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              <span>Chuyên khoa</span>
+            </button>
           </div>
         </div>
 
@@ -525,6 +551,13 @@ export default function QuizIndexPage() {
           onSuccess={() => {
             loadAllMCQDecks();
           }}
+        />
+
+        {/* SPECIALTY MANAGER MODAL */}
+        <SpecialtyManagerModal
+          isOpen={showSpecialtyManager}
+          onClose={() => setShowSpecialtyManager(false)}
+          onChanged={() => loadAllMCQDecks()}
         />
       </div>
     </AuthGuard>

@@ -1,7 +1,7 @@
 import React from "react";
 import { MCQQuestion } from "@/types";
 import { BloomBadge } from "./bloom-badge";
-import { CheckCircle2, XCircle, FileText, Sparkles, AlertCircle, HelpCircle, Lock } from "lucide-react";
+import { CheckCircle2, XCircle, FileText, Sparkles, AlertCircle, HelpCircle, Lock, Pencil, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface QuestionCardProps {
@@ -14,6 +14,8 @@ interface QuestionCardProps {
   hasSubmitted?: boolean;
   isPaused?: boolean;
   onAskAI?: (question: MCQQuestion) => void;
+  onEditQuestion?: (question: MCQQuestion) => void;
+  onDeleteQuestion?: (question: MCQQuestion) => void;
 }
 
 export function QuestionCard({
@@ -26,6 +28,8 @@ export function QuestionCard({
   hasSubmitted = false,
   isPaused = false,
   onAskAI,
+  onEditQuestion,
+  onDeleteQuestion,
 }: QuestionCardProps) {
   const showFeedback = !isExamMode ? selectedOption !== null : hasSubmitted;
   const optionLabels = ["A", "B", "C", "D", "E"];
@@ -57,8 +61,8 @@ export function QuestionCard({
           )}
         </div>
 
-        {/* Bloom Taxonomy Tag */}
-        <div className="flex items-center gap-2">
+        {/* Bloom Taxonomy Tag & Edit/Delete Actions */}
+        <div className="flex items-center gap-2 flex-wrap">
           <BloomBadge level={question.bloomLevel} showDesc size="sm" />
           <span
             className={cn(
@@ -76,6 +80,28 @@ export function QuestionCard({
               ? "Trung Bình"
               : "Cơ Bản"}
           </span>
+
+          {onEditQuestion && !isPaused && (
+            <button
+              type="button"
+              onClick={() => onEditQuestion(question)}
+              className="p-1.5 rounded-lg border border-border/70 bg-background hover:bg-amber-50 dark:hover:bg-amber-950/50 text-muted-foreground hover:text-amber-600 transition-colors"
+              title="Chỉnh sửa câu hỏi này"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          {onDeleteQuestion && !isPaused && (
+            <button
+              type="button"
+              onClick={() => onDeleteQuestion(question)}
+              className="p-1.5 rounded-lg border border-border/70 bg-background hover:bg-rose-50 dark:hover:bg-rose-950/50 text-muted-foreground hover:text-rose-600 transition-colors"
+              title="Xóa câu hỏi này khỏi bộ đề"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
 

@@ -4,7 +4,8 @@ import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { MOCK_MCQ_QUESTIONS } from "@/lib/mock-data";
-import { Deck, MCQQuestion, QuizResult } from "@/types";
+import { BLOOM_TAXONOMY_MAP } from "@/constants/bloom";
+import { BloomLevel, Deck, MCQQuestion, QuizResult } from "@/types";
 import { useAuth } from "@/lib/auth-context";
 import { AuthGuard } from "@/components/auth-guard";
 import { QuestionCard } from "@/components/mcq/question-card";
@@ -34,6 +35,7 @@ import {
   LogOut,
   Check,
   Pencil,
+  Trash2,
   Minus,
   X,
 } from "lucide-react";
@@ -58,13 +60,31 @@ export interface SavedQuizProgress {
 export default function QuizPage() {
   const params = useParams();
   const router = useRouter();
-  const { user, recordQuizSubmission, getUserDecks, syncCloudData } = useAuth();
+  const {
+    user,
+    recordQuizSubmission,
+    getUserDecks,
+    syncCloudData,
+    updateDeckQuestion,
+    deleteDeckQuestion,
+  } = useAuth();
 
   const [deckTitle, setDeckTitle] = useState("Bộ Đề Luyện Trắc Nghiệm Y Khoa");
   const [currentDeck, setCurrentDeck] = useState<Deck | null>(null);
   const [showEditDeckModal, setShowEditDeckModal] = useState(false);
   const [questions, setQuestions] = useState<MCQQuestion[]>([]);
   const [isLoadingDeck, setIsLoadingDeck] = useState(true);
+
+  // Edit / Delete Single Question Modal States
+  const [editingQuestion, setEditingQuestion] = useState<MCQQuestion | null>(null);
+  const [editQVignette, setEditQVignette] = useState("");
+  const [editQText, setEditQText] = useState("");
+  const [editQOptions, setEditQOptions] = useState<string[]>([]);
+  const [editQCorrectIndex, setEditQCorrectIndex] = useState<number>(0);
+  const [editQExplanation, setEditQExplanation] = useState("");
+  const [editQBloom, setEditQBloom] = useState<BloomLevel>("UNDERSTANDING");
+  const [editQDifficulty, setEditQDifficulty] = useState<"EASY" | "MEDIUM" | "HARD">("MEDIUM");
+  const [deletingQuestion, setDeletingQuestion] = useState<MCQQuestion | null>(null);
 
   // Configuration States: Custom Time Settings
   const [timerMinutes, setTimerMinutes] = useState<number>(15);
@@ -633,22 +653,47 @@ export default function QuizPage() {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               {/* LEFT COLUMN: SCROLLABLE FULL QUESTIONS LIST (col-span-8) */}
               <div className="lg:col-span-8 space-y-6">
-                {questions.map((q, idx) => (
-                  <QuestionCard
-                    key={q.id || idx}
-                    question={q}
-                    questionIndex={idx}
-                    totalQuestions={questions.length}
-                    selectedOption={userAnswers[idx] ?? null}
-                    onSelectOption={(optIdx) => handleSelectOption(idx, optIdx)}
-                    isExamMode={isExamMode}
-                    hasSubmitted={hasSubmitted || reviewMode}
-                    isPaused={isPaused}
-                    onAskAI={(quest) => {
-                      router.push(`/ai-tutor?questionId=${quest.id}`);
-                    }}
-                  />
-                ))}
+                {questions.map((q, idx) => {
+                  const canMutateQuestion =
+                    !user?.isDemo && !!currentDeck && currentDeck.id !== "deck_cardio_01";
+                  return (
+                    <QuestionCard
+                      key={q.id || idx}
+                      question={q}
+                      questionIndex={idx}
+                      totalQuestions={questions.length}
+                      selectedOption={userAnswers[idx] ?? null}
+                      onSelectOption={(optIdx) => handleSelectOption(idx, optIdx)}
+                      isExamMode={isExamMode}
+                      hasSubmitted={hasSubmitted || reviewMode}
+                      isPaused={isPaused}
+                      onAskAI={(quest) => {
+                        router.push(`/ai-tutor?questionId=${quest.id}`);
+                      }}
+                      onEditQuestion={
+                        canMutateQuestion
+                          ? (quest) => {
+                              setEditingQuestion(quest);
+                              setEditQVignette(quest.clinicalVignette || "");
+                              setEditQText(quest.questionText || "");
+                              setEditQOptions(
+                                quest.options && quest.options.length >= 2
+                                  ? [...quest.options]
+                                  : ["Phương án A", "Phương án B", "Phương án C", "Phương án D"]
+                              );
+                              setEditQCorrectIndex(quest.correctIndex || 0);
+                              setEditQExplanation(quest.explanation || "");
+                              setEditQBloom(quest.bloomLevel || "UNDERSTANDING");
+                              setEditQDifficulty(quest.difficulty || "MEDIUM");
+                            }
+                          : undefined
+                      }
+                      onDeleteQuestion={
+                        canMutateQuestion ? (quest) => setDeletingQuestion(quest) : undefined
+                      }
+                    />
+                  );
+                })}
 
                 {/* Bottom Finish Prompt */}
                 <div className="p-6 sm:p-8 rounded-3xl border border-border bg-card/60 text-center space-y-4">
@@ -1240,6 +1285,236 @@ export default function QuizPage() {
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
                       <span>Bắt Đầu Lượt Thi Mới (Xóa tiến độ cũ)</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Edit Single MCQ Question Modal */}
+            {editingQuestion && currentDeck && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in">
+                <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-3xl border border-border bg-card p-6 shadow-2xl space-y-4 animate-in zoom-in-95">
+                  <div className="flex items-center justify-between border-b border-border/60 pb-3">
+                    <div className="flex items-center gap-2">
+                      <Pencil className="h-4 w-4 text-amber-600" />
+                      <h3 className="font-bold text-base text-foreground">
+                        Chỉnh Sửa Câu Hỏi Trắc Nghiệm
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingQuestion(null)}
+                      className="text-muted-foreground hover:text-foreground text-sm"
+                    >
+                      ✕
+                    </button>
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!editQText.trim()) return;
+                      const res = updateDeckQuestion(currentDeck.id, editingQuestion.id, {
+                        ...editingQuestion,
+                        clinicalVignette: editQVignette.trim() || undefined,
+                        questionText: editQText.trim(),
+                        options: editQOptions.map((o) => o.trim() || "Phương án"),
+                        correctIndex: editQCorrectIndex,
+                        explanation: editQExplanation.trim(),
+                        bloomLevel: editQBloom,
+                        difficulty: editQDifficulty,
+                      });
+                      if (res.success) {
+                        setQuestions((prev) =>
+                          prev.map((q) =>
+                            q.id === editingQuestion.id
+                              ? {
+                                  ...q,
+                                  clinicalVignette: editQVignette.trim() || undefined,
+                                  questionText: editQText.trim(),
+                                  options: editQOptions.map((o) => o.trim() || "Phương án"),
+                                  correctIndex: editQCorrectIndex,
+                                  explanation: editQExplanation.trim(),
+                                  bloomLevel: editQBloom,
+                                  difficulty: editQDifficulty,
+                                }
+                              : q
+                          )
+                        );
+                        if (res.updatedDeck) setCurrentDeck(res.updatedDeck);
+                        setEditingQuestion(null);
+                      }
+                    }}
+                    className="space-y-4"
+                  >
+                    <div className="space-y-1">
+                      <label className="text-xs font-bold text-muted-foreground">
+                        Tình huống lâm sàng (Tùy chọn)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={editQVignette}
+                        onChange={(e) => setEditQVignette(e.target.value)}
+                        placeholder="Mô tả ca lâm sàng nếu có..."
+                        className="w-full p-3 rounded-xl border border-border bg-background text-xs outline-none focus:ring-2 focus:ring-sky-500/50"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-xs font-bold text-foreground">
+                        Nội dung câu hỏi *
+                      </label>
+                      <textarea
+                        rows={2}
+                        required
+                        value={editQText}
+                        onChange={(e) => setEditQText(e.target.value)}
+                        className="w-full p-3 rounded-xl border border-border bg-background text-xs sm:text-sm font-bold outline-none focus:ring-2 focus:ring-sky-500/50"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label className="text-xs font-bold text-muted-foreground">Bậc Bloom</label>
+                        <select
+                          value={editQBloom}
+                          onChange={(e) => setEditQBloom(e.target.value as BloomLevel)}
+                          className="w-full p-2.5 rounded-xl border border-border bg-background text-xs font-bold outline-none"
+                        >
+                          {(Object.keys(BLOOM_TAXONOMY_MAP) as BloomLevel[]).map((k) => (
+                            <option key={k} value={k}>
+                              {BLOOM_TAXONOMY_MAP[k]?.vietnameseName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-xs font-bold text-muted-foreground">Độ khó</label>
+                        <select
+                          value={editQDifficulty}
+                          onChange={(e) => setEditQDifficulty(e.target.value as "EASY" | "MEDIUM" | "HARD")}
+                          className="w-full p-2.5 rounded-xl border border-border bg-background text-xs font-bold outline-none"
+                        >
+                          <option value="EASY">Cơ Bản</option>
+                          <option value="MEDIUM">Trung Bình</option>
+                          <option value="HARD">Khó (Chuyên Sâu)</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <label className="text-xs font-bold text-foreground">
+                        Các phương án trả lời (Tích chọn đáp án đúng)
+                      </label>
+                      {editQOptions.map((opt, idx) => (
+                        <div key={idx} className="flex items-center gap-2">
+                          <input
+                            type="radio"
+                            name="edit_q_correct"
+                            checked={editQCorrectIndex === idx}
+                            onChange={() => setEditQCorrectIndex(idx)}
+                            className="h-4 w-4 text-emerald-600"
+                          />
+                          <span className="text-xs font-bold text-muted-foreground w-5">
+                            {String.fromCharCode(65 + idx)}.
+                          </span>
+                          <input
+                            type="text"
+                            required
+                            value={opt}
+                            onChange={(e) => {
+                              const next = [...editQOptions];
+                              next[idx] = e.target.value;
+                              setEditQOptions(next);
+                            }}
+                            className="flex-1 p-2.5 rounded-xl border border-border bg-background text-xs font-medium outline-none focus:ring-2 focus:ring-sky-500/50"
+                          />
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-xs font-bold text-muted-foreground">
+                        Giải thích cơ chế &amp; đáp án
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={editQExplanation}
+                        onChange={(e) => setEditQExplanation(e.target.value)}
+                        className="w-full p-3 rounded-xl border border-border bg-background text-xs outline-none focus:ring-2 focus:ring-sky-500/50"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-3 border-t border-border/60">
+                      <button
+                        type="button"
+                        onClick={() => setEditingQuestion(null)}
+                        className="px-4 py-2 rounded-xl border border-border text-xs font-semibold hover:bg-muted"
+                      >
+                        Hủy
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-md shadow-sky-600/20"
+                      >
+                        Lưu Câu Hỏi
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* Delete Single MCQ Question Modal */}
+            {deletingQuestion && currentDeck && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in">
+                <div className="w-full max-w-md rounded-3xl border border-border bg-card p-6 shadow-2xl space-y-4 animate-in zoom-in-95">
+                  <div className="flex items-center gap-3 text-rose-600">
+                    <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-rose-100 dark:bg-rose-950">
+                      <Trash2 className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-base font-black text-foreground">Xóa Câu Hỏi Này?</h3>
+                      <p className="text-xs text-muted-foreground">Lưu thay đổi vĩnh viễn vào bộ đề</p>
+                    </div>
+                  </div>
+                  <div className="p-3.5 rounded-2xl bg-muted/40 border border-border text-xs font-medium text-foreground line-clamp-3">
+                    {deletingQuestion.questionText}
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setDeletingQuestion(null)}
+                      className="px-4 py-2 rounded-xl border border-border text-xs font-semibold hover:bg-muted"
+                    >
+                      Hủy
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const deletedIdx = questions.findIndex((q) => q.id === deletingQuestion.id);
+                        const res = deleteDeckQuestion(currentDeck.id, deletingQuestion.id);
+                        if (res.success) {
+                          setQuestions((prev) => prev.filter((q) => q.id !== deletingQuestion.id));
+                          if (deletedIdx >= 0) {
+                            setUserAnswers((prev) => {
+                              const next: { [index: number]: number } = {};
+                              Object.entries(prev).forEach(([k, v]) => {
+                                const idxNum = Number(k);
+                                if (idxNum < deletedIdx) next[idxNum] = v;
+                                else if (idxNum > deletedIdx) next[idxNum - 1] = v;
+                              });
+                              return next;
+                            });
+                          }
+                          if (res.updatedDeck) setCurrentDeck(res.updatedDeck);
+                        }
+                        setDeletingQuestion(null);
+                      }}
+                      className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-md shadow-rose-600/20"
+                    >
+                      Xóa Vĩnh Viễn
                     </button>
                   </div>
                 </div>

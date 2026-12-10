@@ -4,22 +4,30 @@ import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { MOCK_FLASHCARDS } from "@/lib/mock-data";
-import { FlashcardItem, Deck } from "@/types";
+import { BLOOM_TAXONOMY_MAP } from "@/constants/bloom";
+import { BloomLevel, FlashcardItem, Deck } from "@/types";
 import { useAuth } from "@/lib/auth-context";
 import { FlashcardViewer } from "@/components/flashcard/flashcard-viewer";
 import { AuthGuard } from "@/components/auth-guard";
 import { EditDeckModal } from "@/components/deck/edit-deck-modal";
-import { ArrowLeft, Stethoscope, Sparkles, Layers, FolderTree, PlusCircle, Plus, Pencil } from "lucide-react";
+import { ArrowLeft, Stethoscope, Sparkles, Layers, FolderTree, PlusCircle, Plus, Pencil, Trash2 } from "lucide-react";
 
 export default function FlashcardsPage() {
   const params = useParams();
-  const { user, getUserDecks, syncCloudData } = useAuth();
+  const { user, getUserDecks, syncCloudData, updateDeckFlashcard, deleteDeckFlashcard } = useAuth();
 
   const [deckTitle, setDeckTitle] = useState("Bộ Thẻ Flashcard 3D Y Khoa");
   const [currentDeck, setCurrentDeck] = useState<Deck | null>(null);
   const [showEditDeckModal, setShowEditDeckModal] = useState(false);
   const [cards, setCards] = useState<FlashcardItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+
+  const [editingCard, setEditingCard] = useState<FlashcardItem | null>(null);
+  const [editFront, setEditFront] = useState("");
+  const [editBack, setEditBack] = useState("");
+  const [editHint, setEditHint] = useState("");
+  const [editBloom, setEditBloom] = useState<BloomLevel>("REMEMBERING");
+  const [deletingCard, setDeletingCard] = useState<FlashcardItem | null>(null);
 
   useEffect(() => {
     let isMounted = true;
@@ -184,7 +192,193 @@ export default function FlashcardsPage() {
             </div>
 
             {/* 3D Flashcard Player */}
-            <FlashcardViewer cards={cards} deckTitle={deckTitle} />
+            <FlashcardViewer
+              cards={cards}
+              deckTitle={deckTitle}
+              onEditCard={
+                !user?.isDemo && currentDeck && currentDeck.id !== "deck_pharm_01"
+                  ? (card) => {
+                      setEditingCard(card);
+                      setEditFront(card.front || "");
+                      setEditBack(card.back || "");
+                      setEditHint(card.hint || "");
+                      setEditBloom(card.bloomLevel || "REMEMBERING");
+                    }
+                  : undefined
+              }
+              onDeleteCard={
+                !user?.isDemo && currentDeck && currentDeck.id !== "deck_pharm_01"
+                  ? (card) => setDeletingCard(card)
+                  : undefined
+              }
+            />
+
+            {/* Edit Single Flashcard Modal */}
+            {editingCard && currentDeck && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in">
+                <div className="w-full max-w-lg rounded-3xl border border-border bg-card p-6 shadow-2xl space-y-4 animate-in zoom-in-95">
+                  <div className="flex items-center justify-between border-b border-border/60 pb-3">
+                    <div className="flex items-center gap-2">
+                      <Pencil className="h-4 w-4 text-amber-600" />
+                      <h3 className="font-bold text-base text-foreground">
+                        Chỉnh Sửa Thẻ Flashcard
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingCard(null)}
+                      className="text-muted-foreground hover:text-foreground text-sm"
+                    >
+                      ✕
+                    </button>
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!editFront.trim() || !editBack.trim()) return;
+                      const res = updateDeckFlashcard(currentDeck.id, editingCard.id, {
+                        ...editingCard,
+                        front: editFront.trim(),
+                        back: editBack.trim(),
+                        hint: editHint.trim() || undefined,
+                        bloomLevel: editBloom,
+                      });
+                      if (res.success) {
+                        setCards((prev) =>
+                          prev.map((c) =>
+                            c.id === editingCard.id
+                              ? {
+                                  ...c,
+                                  front: editFront.trim(),
+                                  back: editBack.trim(),
+                                  hint: editHint.trim() || undefined,
+                                  bloomLevel: editBloom,
+                                }
+                              : c
+                          )
+                        );
+                        if (res.updatedDeck) setCurrentDeck(res.updatedDeck);
+                        setEditingCard(null);
+                      }
+                    }}
+                    className="space-y-4"
+                  >
+                    <div className="space-y-1">
+                      <label className="text-xs font-bold text-foreground">
+                        Mặt trước (Câu hỏi / Thuật ngữ) *
+                      </label>
+                      <textarea
+                        rows={3}
+                        required
+                        value={editFront}
+                        onChange={(e) => setEditFront(e.target.value)}
+                        className="w-full p-3 rounded-xl border border-border bg-background text-xs sm:text-sm font-bold outline-none focus:ring-2 focus:ring-purple-500/50"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-xs font-bold text-foreground">
+                        Mặt sau (Đáp án / Cơ chế) *
+                      </label>
+                      <textarea
+                        rows={4}
+                        required
+                        value={editBack}
+                        onChange={(e) => setEditBack(e.target.value)}
+                        className="w-full p-3 rounded-xl border border-border bg-background text-xs sm:text-sm outline-none focus:ring-2 focus:ring-purple-500/50"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label className="text-xs font-bold text-muted-foreground">Gợi ý (Tùy chọn)</label>
+                        <input
+                          type="text"
+                          value={editHint}
+                          onChange={(e) => setEditHint(e.target.value)}
+                          placeholder="Từ khóa gợi nhớ..."
+                          className="w-full p-2.5 rounded-xl border border-border bg-background text-xs outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-xs font-bold text-muted-foreground">Bậc Bloom</label>
+                        <select
+                          value={editBloom}
+                          onChange={(e) => setEditBloom(e.target.value as BloomLevel)}
+                          className="w-full p-2.5 rounded-xl border border-border bg-background text-xs font-bold outline-none"
+                        >
+                          {(Object.keys(BLOOM_TAXONOMY_MAP) as BloomLevel[]).map((k) => (
+                            <option key={k} value={k}>
+                              {BLOOM_TAXONOMY_MAP[k]?.vietnameseName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-3 border-t border-border/60">
+                      <button
+                        type="button"
+                        onClick={() => setEditingCard(null)}
+                        className="px-4 py-2 rounded-xl border border-border text-xs font-semibold hover:bg-muted"
+                      >
+                        Hủy
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-md shadow-purple-600/20"
+                      >
+                        Lưu Thẻ
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* Delete Single Flashcard Modal */}
+            {deletingCard && currentDeck && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in">
+                <div className="w-full max-w-md rounded-3xl border border-border bg-card p-6 shadow-2xl space-y-4 animate-in zoom-in-95">
+                  <div className="flex items-center gap-3 text-rose-600">
+                    <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-rose-100 dark:bg-rose-950">
+                      <Trash2 className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-base font-black text-foreground">Xóa Thẻ Flashcard Này?</h3>
+                      <p className="text-xs text-muted-foreground">Lưu thay đổi vĩnh viễn vào bộ thẻ</p>
+                    </div>
+                  </div>
+                  <div className="p-3.5 rounded-2xl bg-muted/40 border border-border text-xs font-medium text-foreground line-clamp-3">
+                    {deletingCard.front}
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setDeletingCard(null)}
+                      className="px-4 py-2 rounded-xl border border-border text-xs font-semibold hover:bg-muted"
+                    >
+                      Hủy
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = deleteDeckFlashcard(currentDeck.id, deletingCard.id);
+                        if (res.success) {
+                          setCards((prev) => prev.filter((c) => c.id !== deletingCard.id));
+                          if (res.updatedDeck) setCurrentDeck(res.updatedDeck);
+                        }
+                        setDeletingCard(null);
+                      }}
+                      className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-md shadow-rose-600/20"
+                    >
+                      Xóa Vĩnh Viễn
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Edit Deck Modal */}
             <EditDeckModal

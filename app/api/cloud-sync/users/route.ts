@@ -5,9 +5,11 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 // GET all registered users from Cloud Gist
-export async function GET() {
+export async function GET(req: Request) {
   try {
-    const { users } = await getGistData();
+    const { searchParams } = new URL(req.url);
+    const forceFresh = searchParams.get("fresh") === "1";
+    const { users } = await getGistData({ forceFresh });
     return NextResponse.json({
       success: true,
       users,

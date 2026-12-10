@@ -25,6 +25,8 @@ import {
   ChevronDown,
   Lock,
   Bell,
+  Pencil,
+  Check,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ShareRequestsModal } from "@/components/deck/share-requests-modal";
@@ -33,12 +35,17 @@ export function Navbar() {
   const pathname = usePathname();
   const router = useRouter();
   const { theme, setTheme } = useTheme();
-  const { user, isAuthenticated, logout, shareRequests } = useAuth();
+  const { user, isAuthenticated, logout, shareRequests, updateUserProfile } = useAuth();
 
   const [mounted, setMounted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [userDropdownOpen, setUserDropdownOpen] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [showEditProfileModal, setShowEditProfileModal] = useState(false);
+  const [profileName, setProfileName] = useState("");
+  const [profileSchool, setProfileSchool] = useState("");
+  const [profileYear, setProfileYear] = useState<number>(4);
+  const [profileFeedback, setProfileFeedback] = useState<string | null>(null);
 
   const pendingShareCount = (shareRequests || []).filter(
     (r) => r.status === "PENDING"
@@ -233,6 +240,24 @@ export function Navbar() {
                     </Link>
                   )}
 
+                  {!user.isDemo && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileName(user.name || "");
+                        setProfileSchool(user.medicalSchool || "");
+                        setProfileYear(user.yearOfStudy || 4);
+                        setProfileFeedback(null);
+                        setUserDropdownOpen(false);
+                        setShowEditProfileModal(true);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium text-foreground hover:bg-muted transition-colors"
+                    >
+                      <Pencil className="h-4 w-4 text-amber-600" />
+                      <span>Đổi Tên &amp; Chỉnh Hồ Sơ</span>
+                    </button>
+                  )}
+
                   <Link
                     href="/dashboard"
                     onClick={() => setUserDropdownOpen(false)}
@@ -383,6 +408,112 @@ export function Navbar() {
         isOpen={showShareModal}
         onClose={() => setShowShareModal(false)}
       />
+
+      {/* Edit User Profile & Display Name Modal */}
+      {showEditProfileModal && user && !user.isDemo && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in">
+          <div className="w-full max-w-md rounded-3xl border border-border bg-card p-6 shadow-2xl space-y-4 animate-in zoom-in-95">
+            <div className="flex items-center justify-between border-b border-border/60 pb-3">
+              <div className="flex items-center gap-2">
+                <Pencil className="h-4 w-4 text-amber-600" />
+                <h3 className="font-bold text-base text-foreground">
+                  Chỉnh Sửa Tên Hiển Thị &amp; Hồ Sơ
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEditProfileModal(false)}
+                className="text-muted-foreground hover:text-foreground text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const res = await updateUserProfile({
+                  name: profileName.trim(),
+                  medicalSchool: profileSchool.trim() || undefined,
+                  yearOfStudy: profileYear,
+                });
+                if (res.success) {
+                  setShowEditProfileModal(false);
+                } else {
+                  setProfileFeedback(res.error || "Không thể cập nhật hồ sơ.");
+                }
+              }}
+              className="space-y-4"
+            >
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase text-muted-foreground">
+                  Tên Hiển Thị *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={profileName}
+                  onChange={(e) => setProfileName(e.target.value)}
+                  placeholder="VD: BS. Lê Anh Tuấn"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-border bg-background text-xs sm:text-sm font-bold text-foreground focus:ring-2 focus:ring-sky-500/50 outline-none"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase text-muted-foreground">
+                  Trường Y / Bệnh Viện / Khoa
+                </label>
+                <input
+                  type="text"
+                  value={profileSchool}
+                  onChange={(e) => setProfileSchool(e.target.value)}
+                  placeholder="VD: Đại học Y Hà Nội, BV Bạch Mai..."
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-border bg-background text-xs font-medium text-foreground focus:ring-2 focus:ring-sky-500/50 outline-none"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase text-muted-foreground">
+                  Năm Học / Cấp Bậc
+                </label>
+                <select
+                  value={profileYear}
+                  onChange={(e) => setProfileYear(Number(e.target.value))}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-border bg-background text-xs font-bold text-foreground outline-none focus:ring-2 focus:ring-sky-500/50"
+                >
+                  {[1, 2, 3, 4, 5, 6].map((y) => (
+                    <option key={y} value={y}>
+                      Sinh viên Y năm {y}
+                    </option>
+                  ))}
+                  <option value={7}>Bác sĩ Nội trú / Sau Đại học</option>
+                </select>
+              </div>
+
+              {profileFeedback && (
+                <p className="text-xs font-semibold text-rose-600">{profileFeedback}</p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-border/60">
+                <button
+                  type="button"
+                  onClick={() => setShowEditProfileModal(false)}
+                  className="px-4 py-2 rounded-xl border border-border text-xs font-semibold hover:bg-muted"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-md shadow-sky-600/20"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  <span>Lưu Hồ Sơ</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </header>
   );
 }

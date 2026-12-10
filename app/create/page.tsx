@@ -37,8 +37,10 @@ import {
   Check,
   Lightbulb,
   BookOpen,
+  Settings2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { SpecialtyManagerModal } from "@/components/deck/specialty-manager-modal";
 
 export default function CreateStudioPage() {
   const router = useRouter();
@@ -49,6 +51,8 @@ export default function CreateStudioPage() {
     saveUserDeck,
     getUserDecks,
     appendItemsToExistingDeck,
+    getUserSpecialties,
+    addUserSpecialty,
   } = useAuth();
   const [activeTab, setActiveTab] = useState<"AI_GEN" | "BATCH" | "MCQ" | "FLASHCARD">("AI_GEN");
 
@@ -72,7 +76,11 @@ export default function CreateStudioPage() {
   const [newFolderName, setNewFolderName] = useState<string>("Thư Mục Y Khoa Mới");
   const [newFolderParentId, setNewFolderParentId] = useState<string>("ROOT");
 
-  // Specialty States with "Mục Khác"
+  // Specialty States with dynamic user options + "Mục Khác"
+  const [specialtyOptions, setSpecialtyOptions] = useState<string[]>(
+    MEDICAL_SPECIALTIES.filter((s) => s !== "Tất cả chuyên khoa")
+  );
+  const [showSpecialtyManager, setShowSpecialtyManager] = useState(false);
   const [targetSpecialty, setTargetSpecialty] = useState("Nội Tim Mạch");
   const [customSpecialty, setCustomSpecialty] = useState("");
   const [isCustomSpecialty, setIsCustomSpecialty] = useState(false);
@@ -167,26 +175,36 @@ export default function CreateStudioPage() {
     return list;
   };
 
-  // Load User Folders and existing Decks for appending
+  // Load User Folders, Specialties, and existing Decks for appending
   useEffect(() => {
-    const folders = getUserFolders();
-    setAvailableFolders(folders);
-    const flat = flattenFolderHierarchy(folders);
-    setFlattenedFolders(flat);
-    if (flat.length > 0) {
-      setTargetFolderId(flat[0].id);
-    } else {
-      setTargetFolderId("CREATE_NEW");
-    }
+    const refreshStudioMeta = () => {
+      const folders = getUserFolders();
+      setAvailableFolders(folders);
+      const flat = flattenFolderHierarchy(folders);
+      setFlattenedFolders(flat);
+      setTargetFolderId((prev) => {
+        if (prev && prev !== "CREATE_NEW" && flat.some((f) => f.id === prev)) return prev;
+        return flat.length > 0 ? flat[0].id : "CREATE_NEW";
+      });
 
-    const allDecks = getUserDecks();
-    setExistingUserDecks(allDecks);
+      const allDecks = getUserDecks();
+      setExistingUserDecks(allDecks);
+
+      const specs = getUserSpecialties(false);
+      if (specs.length > 0) {
+        setSpecialtyOptions(specs);
+        setTargetSpecialty((prev) => (specs.includes(prev) ? prev : specs[0]));
+      }
+    };
+
+    refreshStudioMeta();
 
     // Read URL query params if user clicked "Nạp thêm" from Quiz or Flashcards view
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
       const urlAppendId = params.get("appendDeckId");
       const urlType = params.get("type");
+      const allDecks = getUserDecks();
       if (urlAppendId) {
         setImportTargetMode("APPEND_EXISTING");
         setAppendTargetDeckId(urlAppendId);
@@ -198,6 +216,9 @@ export default function CreateStudioPage() {
         setAppendTargetDeckId(allDecks[0].id);
       }
     }
+
+    window.addEventListener("medlearn_data_synced", refreshStudioMeta);
+    return () => window.removeEventListener("medlearn_data_synced", refreshStudioMeta);
   }, [user]);
 
   // STANDARDIZED TEMPLATES FOR MCQ & FLASHCARD TEXT IMPORT
@@ -658,6 +679,13 @@ Bloom: (Chọn 1 trong các mức: REMEMBERING, UNDERSTANDING, APPLYING, ANALYZI
       return;
     }
 
+    if (isCustomSpecialty && customSpecialty.trim()) {
+      addUserSpecialty(customSpecialty.trim());
+      setSpecialtyOptions(getUserSpecialties(false));
+      setTargetSpecialty(customSpecialty.trim());
+      setIsCustomSpecialty(false);
+    }
+
     // MODE 1: APPEND ITEMS INTO AN EXISTING DECK
     if (importTargetMode === "APPEND_EXISTING") {
       if (!appendTargetDeckId) {
@@ -982,19 +1010,28 @@ Bloom: (Chọn 1 trong các mức: REMEMBERING, UNDERSTANDING, APPLYING, ANALYZI
                 )}
               </div>
 
-              {/* Specialty Selector with Custom Option */}
+              {/* Specialty Selector with Custom Option & Management Modal */}
               <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-foreground flex items-center justify-between">
-                  <span>🩺 Chuyên Khoa Y Học *</span>
-                  <span className="text-[10px] text-muted-foreground">Có hỗ trợ tự gõ mục khác</span>
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-foreground">
+                    🩺 Chuyên Khoa Y Học *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowSpecialtyManager(true)}
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-sky-600 hover:text-sky-700 dark:text-sky-400 hover:underline"
+                  >
+                    <Settings2 className="h-3 w-3" />
+                    <span>Sửa / Thêm chuyên khoa</span>
+                  </button>
+                </div>
 
                 <select
                   value={isCustomSpecialty ? "KHAC" : targetSpecialty}
                   onChange={(e) => handleSpecialtyChange(e.target.value)}
                   className="w-full px-3.5 py-2.5 rounded-xl border border-border bg-background text-xs font-bold text-foreground outline-none focus:ring-2 focus:ring-sky-500/50"
                 >
-                  {MEDICAL_SPECIALTIES.filter((s) => s !== "Tất cả chuyên khoa").map((s) => (
+                  {specialtyOptions.map((s) => (
                     <option key={s} value={s}>
                       {s}
                     </option>
@@ -1928,6 +1965,23 @@ Bloom: (Chọn 1 trong các mức: REMEMBERING, UNDERSTANDING, APPLYING, ANALYZI
             </div>
           </div>
         )}
+
+        {/* SPECIALTY MANAGER MODAL */}
+        <SpecialtyManagerModal
+          isOpen={showSpecialtyManager}
+          onClose={() => setShowSpecialtyManager(false)}
+          onSelectSpecialty={(spec) => {
+            setIsCustomSpecialty(false);
+            setTargetSpecialty(spec);
+          }}
+          onChanged={() => {
+            const specs = getUserSpecialties(false);
+            setSpecialtyOptions(specs);
+            if (specs.length > 0 && !specs.includes(targetSpecialty)) {
+              setTargetSpecialty(specs[0]);
+            }
+          }}
+        />
       </div>
     </AuthGuard>
   );

@@ -16,15 +16,24 @@ import {
   BrainCircuit,
   Shuffle,
   RotateCcw,
+  Pencil,
+  Trash2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface FlashcardViewerProps {
   cards: FlashcardItem[];
   deckTitle: string;
+  onEditCard?: (card: FlashcardItem) => void;
+  onDeleteCard?: (card: FlashcardItem) => void;
 }
 
-export function FlashcardViewer({ cards: initialCards, deckTitle }: FlashcardViewerProps) {
+export function FlashcardViewer({
+  cards: initialCards,
+  deckTitle,
+  onEditCard,
+  onDeleteCard,
+}: FlashcardViewerProps) {
   const [cards, setCards] = useState<FlashcardItem[]>(initialCards);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isFlipped, setIsFlipped] = useState(false);
@@ -34,7 +43,9 @@ export function FlashcardViewer({ cards: initialCards, deckTitle }: FlashcardVie
 
   useEffect(() => {
     setCards(initialCards);
-    setCurrentIndex(0);
+    setCurrentIndex((prev) =>
+      initialCards.length === 0 ? 0 : Math.min(prev, initialCards.length - 1)
+    );
     setIsFlipped(false);
   }, [initialCards]);
 
@@ -163,6 +174,29 @@ export function FlashcardViewer({ cards: initialCards, deckTitle }: FlashcardVie
             <Shuffle className="h-3.5 w-3.5" />
             <span>Xáo Trộn Thẻ</span>
           </button>
+
+          {currentCard && onEditCard && (
+            <button
+              type="button"
+              onClick={() => onEditCard(currentCard)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl border border-border bg-card hover:bg-amber-50 dark:hover:bg-amber-950/50 text-muted-foreground hover:text-amber-600 text-xs font-bold transition-colors"
+              title="Chỉnh sửa thẻ này"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Sửa thẻ</span>
+            </button>
+          )}
+
+          {currentCard && onDeleteCard && (
+            <button
+              type="button"
+              onClick={() => onDeleteCard(currentCard)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl border border-border bg-card hover:bg-rose-50 dark:hover:bg-rose-950/50 text-muted-foreground hover:text-rose-600 text-xs font-bold transition-colors"
+              title="Xóa thẻ này khỏi bộ thẻ"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
 

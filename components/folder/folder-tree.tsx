@@ -41,10 +41,11 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
     user,
     getUserFolders,
     saveUserFolders,
+    updateUserFolder,
+    deleteUserFolder,
     deleteUserDeck,
     shareRequests,
-    sendShareRequest,
-    respondShareRequest,
+    sentShareRequests,
   } = useAuth();
 
   const [folders, setFolders] = useState<FolderNode[]>([]);
@@ -57,6 +58,12 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
   const [newFolderDesc, setNewFolderDesc] = useState("");
   const [newFolderColor, setNewFolderColor] = useState("#0284c7");
 
+  // Edit folder states
+  const [folderToEdit, setFolderToEdit] = useState<FolderNode | null>(null);
+  const [editFolderName, setEditFolderName] = useState("");
+  const [editFolderDesc, setEditFolderDesc] = useState("");
+  const [editFolderColor, setEditFolderColor] = useState("#0284c7");
+
   // Share states
   const [sharingFolder, setSharingFolder] = useState<FolderNode | null>(null);
   const [deckToShare, setDeckToShare] = useState<Deck | null>(null);
@@ -67,6 +74,7 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
   const [deckToDelete, setDeckToDelete] = useState<{ deck: Deck; folderName?: string } | null>(null);
   const [deckToEdit, setDeckToEdit] = useState<Deck | null>(null);
   const [folderToDelete, setFolderToDelete] = useState<FolderNode | null>(null);
+  const [deleteFolderDecksToo, setDeleteFolderDecksToo] = useState<boolean>(true);
 
   const isDemoUser = user?.isDemo ?? false;
 
@@ -159,6 +167,38 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
     setSelectedParentId(null);
   };
 
+  const handleOpenEditFolder = (folder: FolderNode, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (isDemoUser) {
+      setShowDemoLockAlert(true);
+      return;
+    }
+    setFolderToEdit(folder);
+    setEditFolderName(folder.name);
+    setEditFolderDesc(folder.description || "");
+    setEditFolderColor(folder.color || "#0284c7");
+  };
+
+  const handleSaveEditFolder = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!folderToEdit || !editFolderName.trim()) return;
+    if (isDemoUser) {
+      setShowDemoLockAlert(true);
+      setFolderToEdit(null);
+      return;
+    }
+
+    const res = updateUserFolder(folderToEdit.id, {
+      name: editFolderName.trim(),
+      description: editFolderDesc.trim() || undefined,
+      color: editFolderColor,
+    });
+    if (res.success) {
+      setFolders(getUserFolders());
+      setFolderToEdit(null);
+    }
+  };
+
   const confirmDeleteFolder = () => {
     if (!folderToDelete) return;
     if (isDemoUser) {
@@ -167,17 +207,8 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
       return;
     }
 
-    const filterOut = (list: FolderNode[]): FolderNode[] => {
-      return list
-        .filter((f) => f.id !== folderToDelete.id)
-        .map((f) => ({
-          ...f,
-          children: f.children ? filterOut(f.children) : [],
-        }));
-    };
-    const updated = filterOut(folders);
-    setFolders(updated);
-    saveUserFolders(updated);
+    deleteUserFolder(folderToDelete.id, deleteFolderDecksToo);
+    setFolders(getUserFolders());
     setFolderToDelete(null);
   };
 
@@ -426,8 +457,22 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
 
             <button
               type="button"
+              onClick={(e) => handleOpenEditFolder(folder, e)}
+              className="p-1.5 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/50 text-muted-foreground hover:text-amber-600 transition-colors"
+              title="Đổi tên & chỉnh sửa thư mục"
+            >
+              <Pencil className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
               onClick={(e) => {
                 e.stopPropagation();
+                if (isDemoUser) {
+                  setShowDemoLockAlert(true);
+                  return;
+                }
+                setDeleteFolderDecksToo(true);
                 setFolderToDelete(folder);
               }}
               className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950 text-muted-foreground hover:text-rose-600 transition-colors"
@@ -484,12 +529,16 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
             className="relative inline-flex items-center gap-1.5 px-3.5 py-2 rounded-2xl border border-border bg-background hover:bg-muted font-bold text-xs text-foreground transition-all shadow-xs"
           >
             <Inbox className="h-4 w-4 text-indigo-600" />
-            <span>Lời Mời Chia Sẻ</span>
-            {pendingRequests.length > 0 && (
-              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-rose-500 text-white text-[10px] font-bold animate-pulse">
+            <span>Hộp Thư Chia Sẻ</span>
+            {pendingRequests.length > 0 ? (
+              <span className="flex h-5 min-w-5 px-1 items-center justify-center rounded-full bg-rose-500 text-white text-[10px] font-bold animate-pulse">
                 {pendingRequests.length}
               </span>
-            )}
+            ) : (shareRequests.length > 0 || sentShareRequests.length > 0) ? (
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 font-bold">
+                {shareRequests.length + sentShareRequests.length}
+              </span>
+            ) : null}
           </button>
 
           {/* New Root Folder Button */}
@@ -630,7 +679,7 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
               </div>
               <div>
                 <h3 className="text-base font-black text-foreground">Xác Nhận Xóa Thư Mục</h3>
-                <p className="text-xs text-muted-foreground">Xóa thư mục và toàn bộ nội dung con</p>
+                <p className="text-xs text-muted-foreground">Lưu thay đổi vĩnh viễn trên tài khoản của bạn</p>
               </div>
             </div>
 
@@ -639,9 +688,39 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
               {folderToDelete.description && <div className="text-muted-foreground">{folderToDelete.description}</div>}
             </div>
 
-            <p className="text-xs text-muted-foreground leading-relaxed">
-              Bạn có chắc chắn muốn xóa thư mục này? Toàn bộ thư mục con và các bộ đề bên trong sẽ bị xóa.
-            </p>
+            <div className="space-y-2 text-xs">
+              <label className="flex items-start gap-2.5 p-3 rounded-2xl border border-border bg-background cursor-pointer hover:border-rose-300 transition-colors">
+                <input
+                  type="radio"
+                  name="delete_folder_mode"
+                  checked={deleteFolderDecksToo}
+                  onChange={() => setDeleteFolderDecksToo(true)}
+                  className="mt-0.5 h-4 w-4 text-rose-600"
+                />
+                <div>
+                  <div className="font-bold text-foreground">Xóa thư mục và toàn bộ bộ đề bên trong</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    Xóa đồng bộ vĩnh viễn cả thư mục con lẫn tất cả bộ đề MCQ/Flashcard nằm trong thư mục này.
+                  </div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-2xl border border-border bg-background cursor-pointer hover:border-sky-300 transition-colors">
+                <input
+                  type="radio"
+                  name="delete_folder_mode"
+                  checked={!deleteFolderDecksToo}
+                  onChange={() => setDeleteFolderDecksToo(false)}
+                  className="mt-0.5 h-4 w-4 text-sky-600"
+                />
+                <div>
+                  <div className="font-bold text-foreground">Chỉ gỡ thư mục, giữ lại các bộ đề</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    Các bộ đề bên trong sẽ được chuyển tự động về Ngân Hàng Bộ Đề Của Tôi.
+                  </div>
+                </div>
+              </label>
+            </div>
 
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
@@ -656,9 +735,97 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
                 onClick={confirmDeleteFolder}
                 className="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-md shadow-rose-600/20 transition-all hover:scale-105"
               >
-                Xóa Thư Mục
+                Xác Nhận Xóa
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT FOLDER MODAL */}
+      {folderToEdit && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-md rounded-3xl border border-border bg-card p-6 shadow-2xl space-y-4 animate-in zoom-in-95">
+            <div className="flex items-center justify-between border-b border-border/60 pb-3">
+              <div className="flex items-center gap-2">
+                <Pencil className="h-4 w-4 text-amber-600" />
+                <h3 className="font-bold text-base text-foreground">
+                  Đổi Tên &amp; Chỉnh Sửa Thư Mục
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFolderToEdit(null)}
+                className="text-muted-foreground hover:text-foreground text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditFolder} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase text-muted-foreground">
+                  Tên Thư Mục *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editFolderName}
+                  onChange={(e) => setEditFolderName(e.target.value)}
+                  placeholder="Nhập tên thư mục mới..."
+                  className="w-full px-4 py-2.5 rounded-2xl border border-border bg-background text-xs sm:text-sm font-bold text-foreground focus:ring-2 focus:ring-sky-500/50 outline-none"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase text-muted-foreground">
+                  Mô Tả (Tùy chọn)
+                </label>
+                <textarea
+                  rows={2}
+                  value={editFolderDesc}
+                  onChange={(e) => setEditFolderDesc(e.target.value)}
+                  placeholder="Mô tả nội dung thư mục..."
+                  className="w-full p-3 rounded-2xl border border-border bg-background text-xs text-foreground focus:ring-2 focus:ring-sky-500/50 outline-none"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase text-muted-foreground">
+                  Màu Sắc Biểu Tượng
+                </label>
+                <div className="flex items-center gap-2">
+                  {["#0284c7", "#f43f5e", "#8b5cf6", "#10b981", "#f59e0b", "#06b6d4", "#6366f1"].map((color) => (
+                    <button
+                      key={color}
+                      type="button"
+                      onClick={() => setEditFolderColor(color)}
+                      className={cn(
+                        "h-7 w-7 rounded-xl transition-all",
+                        editFolderColor === color ? "ring-2 ring-foreground ring-offset-2 scale-110" : "opacity-80"
+                      )}
+                      style={{ backgroundColor: color }}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-border/60">
+                <button
+                  type="button"
+                  onClick={() => setFolderToEdit(null)}
+                  className="px-4 py-2.5 rounded-xl border border-border text-xs font-semibold hover:bg-muted"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-md shadow-sky-600/20 transition-all hover:scale-105"
+                >
+                  Lưu Thay Đổi
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

@@ -60,8 +60,12 @@ export interface Deck {
   flashcards?: FlashcardItem[];
   itemCount: number;
   updatedAt: string;
+  updatedAtMs?: number;
   createdAt?: string;
   isSystemMock?: boolean;
+  isShared?: boolean;
+  sharedBy?: string;
+  originalDeckId?: string;
 }
 
 export interface FolderNode {
@@ -74,6 +78,7 @@ export interface FolderNode {
   children?: FolderNode[];
   decks?: Deck[];
   createdAt?: string;
+  updatedAtMs?: number;
   isShared?: boolean;
   sharedBy?: string;
   sharedAt?: string;
@@ -93,13 +98,17 @@ export interface FolderShareRequest {
   recipientEmail?: string;           // email of recipient (lowercase)
   recipientUsername?: string;        // username of recipient (lowercase)
   recipientId?: string;              // user id of recipient (most reliable)
+  recipientName?: string;            // display name of recipient
   targetUsernameOrEmail?: string;    // legacy field kept for backward compat
   status: 'PENDING' | 'ACCEPTED' | 'REJECTED';
   createdAt: string;
+  sharedAtMs?: number;
   folderData?: FolderNode;
   deckData?: Deck;
   deckTitle?: string;
   itemType?: 'FOLDER' | 'DECK';
+  totalDecksCount?: number;
+  totalItemsCount?: number;
 }
 
 export interface BloomScoreMatrix {
