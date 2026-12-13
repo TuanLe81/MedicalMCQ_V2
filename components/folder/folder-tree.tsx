@@ -31,6 +31,7 @@ import { cn } from "@/lib/utils";
 import { EditDeckModal } from "@/components/deck/edit-deck-modal";
 import { ShareItemModal } from "@/components/deck/share-item-modal";
 import { ShareRequestsModal } from "@/components/deck/share-requests-modal";
+import { FolderCombinedModal } from "@/components/folder/folder-combined-modal";
 
 interface FolderTreeProps {
   initialFolders?: FolderNode[];
@@ -68,6 +69,9 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
   const [sharingFolder, setSharingFolder] = useState<FolderNode | null>(null);
   const [deckToShare, setDeckToShare] = useState<Deck | null>(null);
   const [showShareRequestsInbox, setShowShareRequestsInbox] = useState(false);
+
+  // Combined single-folder practice/exam modal state
+  const [combinedPracticeFolder, setCombinedPracticeFolder] = useState<FolderNode | null>(null);
 
   // Delete states
   const [showDemoLockAlert, setShowDemoLockAlert] = useState(false);
@@ -429,6 +433,21 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
 
           {/* Folder Actions */}
           <div className="flex items-center gap-1 shrink-0">
+            {hasChildren && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCombinedPracticeFolder(folder);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-700 hover:to-indigo-700 text-white text-[11px] font-bold shadow-2xs transition-all hover:scale-105 mr-0.5"
+                title="Gộp các bộ đề trong thư mục này thành 1 bài kiểm tra tổng hợp hoặc lật thẻ tổng hợp"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Ôn Tổng Hợp</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={(e) => {
@@ -982,6 +1001,13 @@ export function FolderTree({ initialFolders }: FolderTreeProps) {
           const userFolders = getUserFolders();
           setFolders(userFolders);
         }}
+      />
+
+      {/* COMBINED SINGLE-FOLDER PRACTICE / EXAM MODAL */}
+      <FolderCombinedModal
+        isOpen={!!combinedPracticeFolder}
+        onClose={() => setCombinedPracticeFolder(null)}
+        lockedFolder={combinedPracticeFolder}
       />
     </div>
   );

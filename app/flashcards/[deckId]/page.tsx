@@ -5,22 +5,43 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { MOCK_FLASHCARDS } from "@/lib/mock-data";
 import { BLOOM_TAXONOMY_MAP } from "@/constants/bloom";
-import { BloomLevel, FlashcardItem, Deck } from "@/types";
+import { BloomLevel, FlashcardItem, Deck, FolderNode } from "@/types";
 import { useAuth } from "@/lib/auth-context";
 import { FlashcardViewer } from "@/components/flashcard/flashcard-viewer";
 import { AuthGuard } from "@/components/auth-guard";
 import { EditDeckModal } from "@/components/deck/edit-deck-modal";
+import { FolderCombinedModal } from "@/components/folder/folder-combined-modal";
+import {
+  COMBINED_SESSION_DECK_ID,
+  buildBalancedCombinedFlashcards,
+  findFolderNodeById,
+  validateAndFilterSingleFolderDecks,
+} from "@/lib/combined-session";
 import { ArrowLeft, Stethoscope, Sparkles, Layers, FolderTree, PlusCircle, Plus, Pencil, Trash2 } from "lucide-react";
 
 export default function FlashcardsPage() {
   const params = useParams();
-  const { user, getUserDecks, syncCloudData, updateDeckFlashcard, deleteDeckFlashcard } = useAuth();
+  const {
+    user,
+    getUserFolders,
+    getUserDecks,
+    syncCloudData,
+    updateDeckFlashcard,
+    deleteDeckFlashcard,
+  } = useAuth();
 
   const [deckTitle, setDeckTitle] = useState("Bộ Thẻ Flashcard 3D Y Khoa");
   const [currentDeck, setCurrentDeck] = useState<Deck | null>(null);
   const [showEditDeckModal, setShowEditDeckModal] = useState(false);
   const [cards, setCards] = useState<FlashcardItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+
+  // Combined Single-Folder Flashcard States
+  const [isCombinedSession, setIsCombinedSession] = useState(false);
+  const [combinedFolder, setCombinedFolder] = useState<FolderNode | null>(null);
+  const [combinedDeckCount, setCombinedDeckCount] = useState<number>(0);
+  const [showCombinedReconfigModal, setShowCombinedReconfigModal] = useState(false);
+  const [combinedReloadTick, setCombinedReloadTick] = useState(0);
 
   const [editingCard, setEditingCard] = useState<FlashcardItem | null>(null);
   const [editFront, setEditFront] = useState("");
@@ -30,9 +51,93 @@ export default function FlashcardsPage() {
   const [deletingCard, setDeletingCard] = useState<FlashcardItem | null>(null);
 
   useEffect(() => {
+    const onReconfig = () => setCombinedReloadTick((t) => t + 1);
+    window.addEventListener("medlearn_combined_reconfigured", onReconfig);
+    return () => window.removeEventListener("medlearn_combined_reconfigured", onReconfig);
+  }, []);
+
+  useEffect(() => {
     let isMounted = true;
     const targetId = String(params?.deckId || "");
     const baseId = targetId.replace(/^shared_deck_/, "");
+
+    if (targetId === COMBINED_SESSION_DECK_ID) {
+      setIsCombinedSession(true);
+
+      const loadCombinedFlashcards = async () => {
+        setIsLoading(true);
+        try {
+          const sp =
+            typeof window !== "undefined"
+              ? new URLSearchParams(window.location.search)
+              : new URLSearchParams();
+          const folderId = sp.get("folderId") || "";
+          const requestedDeckIds = (sp.get("decks") || "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const includeSubfolders = sp.get("sub") === "1";
+          const limitRaw = sp.get("limit") || "all";
+          const limit: number | "ALL" =
+            limitRaw === "all" ? "ALL" : Math.max(1, Number(limitRaw) || 20);
+          const shuffle = sp.get("shuffle") !== "0";
+
+          let foundFolder = findFolderNodeById(getUserFolders(), folderId);
+          if (!foundFolder && user && !user.isDemo && folderId) {
+            await syncCloudData();
+            foundFolder = findFolderNodeById(getUserFolders(), folderId);
+          }
+
+          if (!isMounted) return;
+
+          if (!foundFolder) {
+            setCombinedFolder(null);
+            setCards([]);
+            return;
+          }
+
+          const { validDecks } = validateAndFilterSingleFolderDecks(
+            foundFolder.folder,
+            getUserDecks(),
+            requestedDeckIds,
+            "FLASHCARD",
+            includeSubfolders
+          );
+
+          const sampled = buildBalancedCombinedFlashcards(validDecks, {
+            limit,
+            shuffleCards: shuffle,
+          });
+
+          const title = `Tổng hợp: ${foundFolder.folder.name}`;
+          setCombinedFolder(foundFolder.folder);
+          setCombinedDeckCount(validDecks.length);
+          setDeckTitle(title);
+          setCurrentDeck({
+            id: COMBINED_SESSION_DECK_ID,
+            title,
+            type: "FLASHCARD",
+            specialty: foundFolder.folder.name,
+            itemCount: sampled.length,
+            flashcards: sampled,
+            updatedAt: new Date().toISOString().split("T")[0],
+          });
+          setCards(sampled);
+        } catch (e) {
+          if (isMounted) setCards([]);
+        } finally {
+          if (isMounted) setIsLoading(false);
+        }
+      };
+
+      loadCombinedFlashcards();
+      return () => {
+        isMounted = false;
+      };
+    }
+
+    setIsCombinedSession(false);
+    setCombinedFolder(null);
 
     const findMatchingDeck = () => {
       const allDecks = getUserDecks();
@@ -103,7 +208,7 @@ export default function FlashcardsPage() {
       isMounted = false;
       window.removeEventListener("medlearn_data_synced", handleSync);
     };
-  }, [params?.deckId, user]);
+  }, [params?.deckId, user, combinedReloadTick]);
 
   return (
     <AuthGuard
@@ -158,7 +263,9 @@ export default function FlashcardsPage() {
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 uppercase">
-                      Flashcard 3D ({cards.length} thẻ)
+                      {isCombinedSession
+                        ? `🗂️ Lật Thẻ Tổng Hợp (${combinedDeckCount} bộ • ${cards.length} thẻ)`
+                        : `Flashcard 3D (${cards.length} thẻ)`}
                     </span>
                     <span className="text-xs text-muted-foreground">Spaced Repetition</span>
                   </div>
@@ -166,7 +273,7 @@ export default function FlashcardsPage() {
                     <h1 className="text-lg sm:text-xl font-bold text-foreground leading-tight">
                       {deckTitle}
                     </h1>
-                    {currentDeck && (
+                    {currentDeck && !isCombinedSession && (
                       <button
                         type="button"
                         onClick={() => setShowEditDeckModal(true)}
@@ -180,15 +287,27 @@ export default function FlashcardsPage() {
                 </div>
               </div>
 
-              {/* Action: Append More Cards */}
-              <Link
-                href={`/create?appendDeckId=${params?.deckId}&type=FLASHCARD`}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-purple-200 dark:border-purple-800 bg-purple-50 dark:bg-purple-950/40 hover:bg-purple-100 dark:hover:bg-purple-900/60 text-purple-700 dark:text-purple-300 font-bold text-xs transition-all shadow-2xs self-start sm:self-center"
-                title="Nạp thêm thẻ vào bộ flashcard này"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Nạp Thêm Thẻ</span>
-              </Link>
+              {/* Action: Append More Cards or Reconfigure Combined Decks */}
+              {isCombinedSession ? (
+                <button
+                  type="button"
+                  onClick={() => setShowCombinedReconfigModal(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-purple-200 dark:border-purple-800 bg-purple-50 dark:bg-purple-950/40 hover:bg-purple-100 dark:hover:bg-purple-900/60 text-purple-700 dark:text-purple-300 font-bold text-xs transition-all shadow-2xs self-start sm:self-center"
+                  title="Chọn lại các bộ thẻ trong thư mục này"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>Chọn Lại Bộ Gộp</span>
+                </button>
+              ) : (
+                <Link
+                  href={`/create?appendDeckId=${params?.deckId}&type=FLASHCARD`}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-purple-200 dark:border-purple-800 bg-purple-50 dark:bg-purple-950/40 hover:bg-purple-100 dark:hover:bg-purple-900/60 text-purple-700 dark:text-purple-300 font-bold text-xs transition-all shadow-2xs self-start sm:self-center"
+                  title="Nạp thêm thẻ vào bộ flashcard này"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Nạp Thêm Thẻ</span>
+                </Link>
+              )}
             </div>
 
             {/* 3D Flashcard Player */}
@@ -196,7 +315,10 @@ export default function FlashcardsPage() {
               cards={cards}
               deckTitle={deckTitle}
               onEditCard={
-                !user?.isDemo && currentDeck && currentDeck.id !== "deck_pharm_01"
+                !user?.isDemo &&
+                currentDeck &&
+                currentDeck.id !== "deck_pharm_01" &&
+                (!isCombinedSession || cards.some((c) => Boolean(c.sourceDeckId)))
                   ? (card) => {
                       setEditingCard(card);
                       setEditFront(card.front || "");
@@ -207,7 +329,10 @@ export default function FlashcardsPage() {
                   : undefined
               }
               onDeleteCard={
-                !user?.isDemo && currentDeck && currentDeck.id !== "deck_pharm_01"
+                !user?.isDemo &&
+                currentDeck &&
+                currentDeck.id !== "deck_pharm_01" &&
+                (!isCombinedSession || cards.some((c) => Boolean(c.sourceDeckId)))
                   ? (card) => setDeletingCard(card)
                   : undefined
               }
@@ -237,7 +362,8 @@ export default function FlashcardsPage() {
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (!editFront.trim() || !editBack.trim()) return;
-                      const res = updateDeckFlashcard(currentDeck.id, editingCard.id, {
+                      const targetDeckId = editingCard.sourceDeckId || currentDeck.id;
+                      const res = updateDeckFlashcard(targetDeckId, editingCard.id, {
                         ...editingCard,
                         front: editFront.trim(),
                         back: editBack.trim(),
@@ -258,7 +384,7 @@ export default function FlashcardsPage() {
                               : c
                           )
                         );
-                        if (res.updatedDeck) setCurrentDeck(res.updatedDeck);
+                        if (!isCombinedSession && res.updatedDeck) setCurrentDeck(res.updatedDeck);
                         setEditingCard(null);
                       }
                     }}
@@ -364,10 +490,11 @@ export default function FlashcardsPage() {
                     <button
                       type="button"
                       onClick={() => {
-                        const res = deleteDeckFlashcard(currentDeck.id, deletingCard.id);
+                        const targetDeckId = deletingCard.sourceDeckId || currentDeck.id;
+                        const res = deleteDeckFlashcard(targetDeckId, deletingCard.id);
                         if (res.success) {
                           setCards((prev) => prev.filter((c) => c.id !== deletingCard.id));
-                          if (res.updatedDeck) setCurrentDeck(res.updatedDeck);
+                          if (!isCombinedSession && res.updatedDeck) setCurrentDeck(res.updatedDeck);
                         }
                         setDeletingCard(null);
                       }}
@@ -389,6 +516,14 @@ export default function FlashcardsPage() {
                 setDeckTitle(updated.title);
                 setCurrentDeck(updated);
               }}
+            />
+
+            {/* Reconfigure Single-Folder Combined Flashcard Modal */}
+            <FolderCombinedModal
+              isOpen={showCombinedReconfigModal}
+              onClose={() => setShowCombinedReconfigModal(false)}
+              lockedFolder={combinedFolder}
+              defaultMode="FLASHCARD"
             />
           </>
         )}

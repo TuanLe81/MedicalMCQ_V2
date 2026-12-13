@@ -32,6 +32,7 @@ import { cn } from "@/lib/utils";
 import { EditDeckModal } from "@/components/deck/edit-deck-modal";
 import { ShareItemModal } from "@/components/deck/share-item-modal";
 import { SpecialtyManagerModal } from "@/components/deck/specialty-manager-modal";
+import { FolderCombinedModal } from "@/components/folder/folder-combined-modal";
 
 export default function FlashcardsIndexPage() {
   const { user, getUserDecks, deleteUserDeck, getUserSpecialties } = useAuth();
@@ -39,6 +40,7 @@ export default function FlashcardsIndexPage() {
   const [decks, setDecks] = useState<DeckWithFolder[]>([]);
   const [specialtyOptions, setSpecialtyOptions] = useState<string[]>(MEDICAL_SPECIALTIES);
   const [showSpecialtyManager, setShowSpecialtyManager] = useState(false);
+  const [showFolderCombinedModal, setShowFolderCombinedModal] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSpecialty, setSelectedSpecialty] = useState("Tất cả chuyên khoa");
   const [deckToDelete, setDeckToDelete] = useState<DeckWithFolder | null>(null);
@@ -134,6 +136,15 @@ export default function FlashcardsIndexPage() {
           </div>
 
           <div className="flex items-center gap-2.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowFolderCombinedModal(true)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl border border-purple-200 dark:border-purple-800 bg-purple-50/80 dark:bg-purple-950/50 hover:bg-purple-100 dark:hover:bg-purple-900/60 font-bold text-xs text-purple-700 dark:text-purple-300 transition-all shadow-xs"
+            >
+              <Sparkles className="h-4 w-4 text-purple-600 dark:text-purple-400" />
+              <span>Ôn Tổng Hợp Theo Thư Mục</span>
+            </button>
+
             <Link
               href="/folders"
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl border border-border bg-card hover:bg-muted font-bold text-xs text-foreground transition-all shadow-xs"
@@ -517,6 +528,13 @@ export default function FlashcardsIndexPage() {
           isOpen={showSpecialtyManager}
           onClose={() => setShowSpecialtyManager(false)}
           onChanged={() => loadAllFlashcardDecks()}
+        />
+
+        {/* COMBINED SINGLE-FOLDER FLASHCARD MODAL */}
+        <FolderCombinedModal
+          isOpen={showFolderCombinedModal}
+          onClose={() => setShowFolderCombinedModal(false)}
+          defaultMode="FLASHCARD"
         />
       </div>
     </AuthGuard>

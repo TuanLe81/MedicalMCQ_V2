@@ -5,11 +5,20 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { MOCK_MCQ_QUESTIONS } from "@/lib/mock-data";
 import { BLOOM_TAXONOMY_MAP } from "@/constants/bloom";
-import { BloomLevel, Deck, MCQQuestion, QuizResult } from "@/types";
+import { BloomLevel, Deck, FolderNode, MCQQuestion, QuizResult } from "@/types";
 import { useAuth } from "@/lib/auth-context";
 import { AuthGuard } from "@/components/auth-guard";
 import { QuestionCard } from "@/components/mcq/question-card";
 import { QuizResultModal } from "@/components/mcq/quiz-result-modal";
+import { FolderCombinedModal } from "@/components/folder/folder-combined-modal";
+import {
+  COMBINED_SESSION_DECK_ID,
+  buildBalancedCombinedQuestions,
+  calculateDeckBreakdown,
+  findFolderNodeById,
+  suggestCombinedTimerMinutes,
+  validateAndFilterSingleFolderDecks,
+} from "@/lib/combined-session";
 import { calculateBloomMatrix, formatTime } from "@/lib/utils";
 import {
   ArrowLeft,
@@ -55,6 +64,7 @@ export interface SavedQuizProgress {
   answeredCount: number;
   savedAt: string;
   timestamp: number;
+  savedQuestions?: MCQQuestion[];
 }
 
 export default function QuizPage() {
@@ -63,6 +73,7 @@ export default function QuizPage() {
   const {
     user,
     recordQuizSubmission,
+    getUserFolders,
     getUserDecks,
     syncCloudData,
     updateDeckQuestion,
@@ -74,6 +85,20 @@ export default function QuizPage() {
   const [showEditDeckModal, setShowEditDeckModal] = useState(false);
   const [questions, setQuestions] = useState<MCQQuestion[]>([]);
   const [isLoadingDeck, setIsLoadingDeck] = useState(true);
+
+  // Combined Single-Folder Exam States
+  const [isCombinedSession, setIsCombinedSession] = useState(false);
+  const [combinedFolder, setCombinedFolder] = useState<FolderNode | null>(null);
+  const [combinedDeckCount, setCombinedDeckCount] = useState<number>(0);
+  const [showCombinedReconfigModal, setShowCombinedReconfigModal] = useState(false);
+  const [combinedReloadTick, setCombinedReloadTick] = useState(0);
+  const combinedConfigRef = useRef<{
+    folderId: string;
+    deckIds: string[];
+    includeSubfolders: boolean;
+    limit: number | "ALL";
+    shuffle: boolean;
+  } | null>(null);
 
   // Edit / Delete Single Question Modal States
   const [editingQuestion, setEditingQuestion] = useState<MCQQuestion | null>(null);
@@ -111,14 +136,131 @@ export default function QuizPage() {
   const [showResumeModal, setShowResumeModal] = useState<boolean>(false);
 
   const getProgressStorageKey = (deckId: string, userId?: string) => {
+    if (deckId === COMBINED_SESSION_DECK_ID && typeof window !== "undefined") {
+      const fid = new URLSearchParams(window.location.search).get("folderId") || "folder";
+      return `medlearn_quiz_paused_${userId || "guest"}_${deckId}_${fid}`;
+    }
     return `medlearn_quiz_paused_${userId || "guest"}_${deckId}`;
   };
 
-  // Load user-scoped deck logic with fallback matching & live cloud sync recovery
+  useEffect(() => {
+    const onReconfig = () => setCombinedReloadTick((t) => t + 1);
+    window.addEventListener("medlearn_combined_reconfigured", onReconfig);
+    return () => window.removeEventListener("medlearn_combined_reconfigured", onReconfig);
+  }, []);
+
+  // Load user-scoped deck logic (or ephemeral single-folder combined exam) with live cloud sync recovery
   useEffect(() => {
     let isMounted = true;
     const targetId = String(params?.deckId || "");
     const baseId = targetId.replace(/^shared_deck_/, "");
+
+    if (targetId === COMBINED_SESSION_DECK_ID) {
+      setIsCombinedSession(true);
+
+      const loadCombinedExam = async () => {
+        setIsLoadingDeck(true);
+        try {
+          const sp =
+            typeof window !== "undefined"
+              ? new URLSearchParams(window.location.search)
+              : new URLSearchParams();
+          const folderId = sp.get("folderId") || "";
+          const requestedDeckIds = (sp.get("decks") || "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const includeSubfolders = sp.get("sub") === "1";
+          const limitRaw = sp.get("limit") || "all";
+          const limit: number | "ALL" =
+            limitRaw === "all" ? "ALL" : Math.max(1, Number(limitRaw) || 20);
+          const shuffle = sp.get("shuffle") !== "0";
+          const timeParam = sp.get("time");
+
+          let foundFolder = findFolderNodeById(getUserFolders(), folderId);
+          if (!foundFolder && user && !user.isDemo && folderId) {
+            await syncCloudData();
+            foundFolder = findFolderNodeById(getUserFolders(), folderId);
+          }
+
+          if (!isMounted) return;
+
+          if (!foundFolder) {
+            setCombinedFolder(null);
+            setQuestions([]);
+            return;
+          }
+
+          const { validDecks } = validateAndFilterSingleFolderDecks(
+            foundFolder.folder,
+            getUserDecks(),
+            requestedDeckIds,
+            "MCQ",
+            includeSubfolders
+          );
+
+          const sampled = buildBalancedCombinedQuestions(validDecks, {
+            limit,
+            shuffleQuestions: shuffle,
+            shuffleOptions: shuffle,
+          });
+
+          combinedConfigRef.current = {
+            folderId: foundFolder.folder.id,
+            deckIds: validDecks.map((d) => d.deck.id),
+            includeSubfolders,
+            limit,
+            shuffle,
+          };
+
+          const title = `Tổng hợp: ${foundFolder.folder.name}`;
+          setCombinedFolder(foundFolder.folder);
+          setCombinedDeckCount(validDecks.length);
+          setDeckTitle(title);
+          setCurrentDeck({
+            id: COMBINED_SESSION_DECK_ID,
+            title,
+            type: "MCQ",
+            specialty: foundFolder.folder.name,
+            itemCount: sampled.length,
+            questions: sampled,
+            updatedAt: new Date().toISOString().split("T")[0],
+          });
+          setQuestions(sampled);
+          setUserAnswers({});
+          setHasSubmitted(false);
+          setQuizResult(null);
+          setReviewMode(false);
+          setElapsedSeconds(0);
+
+          if (timeParam === "unlimited") {
+            setIsUnlimitedTime(true);
+          } else {
+            const mins =
+              timeParam && Number(timeParam) > 0
+                ? Math.min(300, Math.max(1, Number(timeParam)))
+                : suggestCombinedTimerMinutes(sampled.length);
+            setIsUnlimitedTime(false);
+            setTimerMinutes(mins);
+            setCustomInputMinutes(String(mins));
+            setSecondsRemaining(mins * 60);
+          }
+        } catch (e) {
+          if (isMounted) setQuestions([]);
+        } finally {
+          if (isMounted) setIsLoadingDeck(false);
+        }
+      };
+
+      loadCombinedExam();
+      return () => {
+        isMounted = false;
+      };
+    }
+
+    setIsCombinedSession(false);
+    setCombinedFolder(null);
+    combinedConfigRef.current = null;
 
     const findMatchingDeck = () => {
       const allDecks = getUserDecks();
@@ -189,7 +331,7 @@ export default function QuizPage() {
       isMounted = false;
       window.removeEventListener("medlearn_data_synced", handleSync);
     };
-  }, [params?.deckId, user]);
+  }, [params?.deckId, user, combinedReloadTick]);
 
   // Check if user has a previously paused quiz session for this deck
   useEffect(() => {
@@ -210,6 +352,12 @@ export default function QuizPage() {
   // Restore saved quiz progress
   const handleRestoreProgress = () => {
     if (!savedResumeProgress) return;
+    if (
+      Array.isArray(savedResumeProgress.savedQuestions) &&
+      savedResumeProgress.savedQuestions.length > 0
+    ) {
+      setQuestions(savedResumeProgress.savedQuestions);
+    }
     setUserAnswers(savedResumeProgress.userAnswers || {});
     setSecondsRemaining(savedResumeProgress.secondsRemaining ?? timerMinutes * 60);
     setElapsedSeconds(savedResumeProgress.elapsedSeconds ?? 0);
@@ -318,6 +466,7 @@ export default function QuizPage() {
         answeredCount: answered,
         savedAt: new Date().toLocaleString("vi-VN"),
         timestamp: Date.now(),
+        ...(isCombinedSession ? { savedQuestions: questions } : {}),
       };
 
       try {
@@ -364,6 +513,9 @@ export default function QuizPage() {
     const incorrect = total - correct;
     const percentage = total > 0 ? Math.round((correct / total) * 100) : 0;
     const bloomMatrix = calculateBloomMatrix(questions, userAnswers);
+    const deckBreakdown = isCombinedSession
+      ? calculateDeckBreakdown(questions, userAnswers)
+      : undefined;
 
     const result: QuizResult = {
       deckId: (params?.deckId as string) || "deck_custom",
@@ -375,6 +527,10 @@ export default function QuizPage() {
       timeSpentSeconds: isUnlimitedTime ? elapsedSeconds : timerMinutes * 60 - secondsRemaining,
       bloomMatrix,
       userAnswers,
+      isCombinedSession,
+      sourceFolderId: combinedFolder?.id,
+      sourceFolderName: combinedFolder?.name,
+      deckBreakdown,
     };
 
     // Update real-time score in Leaderboard & AuthContext (Only when submitting)
@@ -392,6 +548,29 @@ export default function QuizPage() {
       localStorage.removeItem(key);
       setSavedResumeProgress(null);
     } catch (e) {}
+
+    // If combined folder exam, re-sample a fresh balanced test from the selected folder decks
+    if (isCombinedSession && combinedConfigRef.current) {
+      const cfg = combinedConfigRef.current;
+      const found = findFolderNodeById(getUserFolders(), cfg.folderId);
+      if (found) {
+        const { validDecks } = validateAndFilterSingleFolderDecks(
+          found.folder,
+          getUserDecks(),
+          cfg.deckIds,
+          "MCQ",
+          cfg.includeSubfolders
+        );
+        const resampled = buildBalancedCombinedQuestions(validDecks, {
+          limit: cfg.limit,
+          shuffleQuestions: cfg.shuffle,
+          shuffleOptions: cfg.shuffle,
+        });
+        if (resampled.length > 0) {
+          setQuestions(resampled);
+        }
+      }
+    }
 
     setUserAnswers({});
     setHasSubmitted(false);
@@ -488,8 +667,17 @@ export default function QuizPage() {
                 </Link>
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 uppercase">
-                      Luyện Tập Cuộn ({questions.length} câu)
+                    <span
+                      className={cn(
+                        "text-[11px] font-bold px-2 py-0.5 rounded-md uppercase",
+                        isCombinedSession
+                          ? "bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300"
+                          : "bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300"
+                      )}
+                    >
+                      {isCombinedSession
+                        ? `🎯 Bài Thi Tổng Hợp (${combinedDeckCount} bộ • ${questions.length} câu)`
+                        : `Luyện Tập Cuộn (${questions.length} câu)`}
                     </span>
                     <span className="text-xs text-muted-foreground">Chuẩn Thang Đo Bloom</span>
                   </div>
@@ -497,7 +685,7 @@ export default function QuizPage() {
                     <h1 className="text-lg sm:text-2xl font-black text-foreground leading-tight">
                       {deckTitle}
                     </h1>
-                    {currentDeck && (
+                    {currentDeck && !isCombinedSession && (
                       <button
                         type="button"
                         onClick={() => setShowEditDeckModal(true)}
@@ -512,15 +700,26 @@ export default function QuizPage() {
               </div>
 
               <div className="flex items-center gap-2 flex-wrap">
-                {/* Append Questions Button */}
-                <Link
-                  href={`/create?appendDeckId=${params?.deckId}&type=MCQ`}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/60 text-sky-700 dark:text-sky-300 font-bold text-xs transition-all shadow-2xs"
-                  title="Nạp thêm câu hỏi vào bộ đề này"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Nạp Thêm Câu</span>
-                </Link>
+                {isCombinedSession ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowCombinedReconfigModal(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 font-bold text-xs transition-all shadow-2xs"
+                    title="Chọn lại các bộ đề hoặc số câu trong thư mục này"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    <span>Chọn Lại Bộ Gộp</span>
+                  </button>
+                ) : (
+                  <Link
+                    href={`/create?appendDeckId=${params?.deckId}&type=MCQ`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/60 text-sky-700 dark:text-sky-300 font-bold text-xs transition-all shadow-2xs"
+                    title="Nạp thêm câu hỏi vào bộ đề này"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Nạp Thêm Câu</span>
+                  </Link>
+                )}
 
                 {/* Mode Switcher */}
                 {!hasSubmitted && !reviewMode && (
@@ -654,8 +853,12 @@ export default function QuizPage() {
               {/* LEFT COLUMN: SCROLLABLE FULL QUESTIONS LIST (col-span-8) */}
               <div className="lg:col-span-8 space-y-6">
                 {questions.map((q, idx) => {
+                  const targetSourceDeckId = q.sourceDeckId || currentDeck?.id;
                   const canMutateQuestion =
-                    !user?.isDemo && !!currentDeck && currentDeck.id !== "deck_cardio_01";
+                    !user?.isDemo &&
+                    !!targetSourceDeckId &&
+                    targetSourceDeckId !== "deck_cardio_01" &&
+                    targetSourceDeckId !== COMBINED_SESSION_DECK_ID;
                   return (
                     <QuestionCard
                       key={q.id || idx}
@@ -1315,7 +1518,8 @@ export default function QuizPage() {
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (!editQText.trim()) return;
-                      const res = updateDeckQuestion(currentDeck.id, editingQuestion.id, {
+                      const targetDeckId = editingQuestion.sourceDeckId || currentDeck.id;
+                      const res = updateDeckQuestion(targetDeckId, editingQuestion.id, {
                         ...editingQuestion,
                         clinicalVignette: editQVignette.trim() || undefined,
                         questionText: editQText.trim(),
@@ -1342,7 +1546,7 @@ export default function QuizPage() {
                               : q
                           )
                         );
-                        if (res.updatedDeck) setCurrentDeck(res.updatedDeck);
+                        if (!isCombinedSession && res.updatedDeck) setCurrentDeck(res.updatedDeck);
                         setEditingQuestion(null);
                       }
                     }}
@@ -1494,7 +1698,8 @@ export default function QuizPage() {
                       type="button"
                       onClick={() => {
                         const deletedIdx = questions.findIndex((q) => q.id === deletingQuestion.id);
-                        const res = deleteDeckQuestion(currentDeck.id, deletingQuestion.id);
+                        const targetDeckId = deletingQuestion.sourceDeckId || currentDeck.id;
+                        const res = deleteDeckQuestion(targetDeckId, deletingQuestion.id);
                         if (res.success) {
                           setQuestions((prev) => prev.filter((q) => q.id !== deletingQuestion.id));
                           if (deletedIdx >= 0) {
@@ -1508,7 +1713,7 @@ export default function QuizPage() {
                               return next;
                             });
                           }
-                          if (res.updatedDeck) setCurrentDeck(res.updatedDeck);
+                          if (!isCombinedSession && res.updatedDeck) setCurrentDeck(res.updatedDeck);
                         }
                         setDeletingQuestion(null);
                       }}
@@ -1530,6 +1735,14 @@ export default function QuizPage() {
                 setDeckTitle(updated.title);
                 setCurrentDeck(updated);
               }}
+            />
+
+            {/* Reconfigure Single-Folder Combined Exam Modal */}
+            <FolderCombinedModal
+              isOpen={showCombinedReconfigModal}
+              onClose={() => setShowCombinedReconfigModal(false)}
+              lockedFolder={combinedFolder}
+              defaultMode="MCQ"
             />
 
             {/* Quiz Result Modal */}

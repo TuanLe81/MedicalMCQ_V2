@@ -33,6 +33,7 @@ import { cn } from "@/lib/utils";
 import { EditDeckModal } from "@/components/deck/edit-deck-modal";
 import { ShareItemModal } from "@/components/deck/share-item-modal";
 import { SpecialtyManagerModal } from "@/components/deck/specialty-manager-modal";
+import { FolderCombinedModal } from "@/components/folder/folder-combined-modal";
 
 export default function QuizIndexPage() {
   const { user, getUserDecks, deleteUserDeck, getUserSpecialties } = useAuth();
@@ -40,6 +41,7 @@ export default function QuizIndexPage() {
   const [decks, setDecks] = useState<DeckWithFolder[]>([]);
   const [specialtyOptions, setSpecialtyOptions] = useState<string[]>(MEDICAL_SPECIALTIES);
   const [showSpecialtyManager, setShowSpecialtyManager] = useState(false);
+  const [showFolderCombinedModal, setShowFolderCombinedModal] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSpecialty, setSelectedSpecialty] = useState("Tất cả chuyên khoa");
   const [deckToDelete, setDeckToDelete] = useState<DeckWithFolder | null>(null);
@@ -157,6 +159,15 @@ export default function QuizIndexPage() {
           </div>
 
           <div className="flex items-center gap-2.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowFolderCombinedModal(true)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/80 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 font-bold text-xs text-indigo-700 dark:text-indigo-300 transition-all shadow-xs"
+            >
+              <Sparkles className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+              <span>Thi Tổng Hợp Theo Thư Mục</span>
+            </button>
+
             <Link
               href="/folders"
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl border border-border bg-card hover:bg-muted font-bold text-xs text-foreground transition-all shadow-xs"
@@ -558,6 +569,13 @@ export default function QuizIndexPage() {
           isOpen={showSpecialtyManager}
           onClose={() => setShowSpecialtyManager(false)}
           onChanged={() => loadAllMCQDecks()}
+        />
+
+        {/* COMBINED SINGLE-FOLDER EXAM MODAL */}
+        <FolderCombinedModal
+          isOpen={showFolderCombinedModal}
+          onClose={() => setShowFolderCombinedModal(false)}
+          defaultMode="MCQ"
         />
       </div>
     </AuthGuard>

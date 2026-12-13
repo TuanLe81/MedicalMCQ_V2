@@ -102,6 +102,64 @@ export function QuizResultModal({
           </div>
         </div>
 
+        {/* Per-Deck Breakdown for Combined Single-Folder Exams */}
+        {result.deckBreakdown && result.deckBreakdown.length > 0 && (
+          <div className="space-y-3 rounded-2xl border border-sky-200 dark:border-sky-900/60 bg-sky-50/30 dark:bg-sky-950/20 p-5">
+            <div className="flex items-center justify-between border-b border-border/60 pb-3">
+              <div className="flex items-center gap-2">
+                <BarChart3 className="h-5 w-5 text-sky-600 dark:text-sky-400" />
+                <h3 className="font-bold text-sm text-foreground">
+                  PHÂN TÍCH ĐIỂM THEO TỪNG BỘ ĐỀ THÀNH PHẦN
+                </h3>
+              </div>
+              <span className="text-xs text-muted-foreground">
+                {result.deckBreakdown.length} bộ đề trong thư mục
+              </span>
+            </div>
+
+            <div className="space-y-3 pt-1">
+              {result.deckBreakdown.map((dItem) => {
+                const barColor =
+                  dItem.percentage >= 70
+                    ? "bg-emerald-500"
+                    : dItem.percentage >= 40
+                    ? "bg-amber-500"
+                    : "bg-rose-500";
+                const textColor =
+                  dItem.percentage >= 70
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : dItem.percentage >= 40
+                    ? "text-amber-600 dark:text-amber-400"
+                    : "text-rose-600 dark:text-rose-400";
+
+                return (
+                  <div key={dItem.deckId} className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                      <span className="text-foreground font-bold truncate">
+                        📚 {dItem.deckTitle}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-muted-foreground">
+                          {dItem.correct}/{dItem.total} câu
+                        </span>
+                        <span className={cn("font-black", textColor)}>
+                          {dItem.percentage}%
+                        </span>
+                      </div>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                      <div
+                        className={cn("h-full rounded-full transition-all duration-500", barColor)}
+                        style={{ width: `${dItem.percentage}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Bloom's Taxonomy Cognitive Breakdown Matrix */}
         <div className="space-y-3 rounded-2xl border border-border bg-muted/20 p-5">
           <div className="flex items-center justify-between border-b border-border/60 pb-3">

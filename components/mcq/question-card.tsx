@@ -46,13 +46,18 @@ export function QuestionCard({
     >
       {/* Header: Question Number + Bloom Level + Difficulty */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 pb-4">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
           <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 font-bold text-xs">
             #{questionIndex + 1}
           </span>
           <span className="text-xs font-semibold text-muted-foreground">
             Câu hỏi {questionIndex + 1} / {totalQuestions}
           </span>
+          {question.sourceDeckTitle && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 max-w-[240px] truncate">
+              📚 {question.sourceDeckTitle}
+            </span>
+          )}
           {isPaused && (
             <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-200 border border-amber-300">
               <Lock className="h-3 w-3" />

@@ -30,6 +30,8 @@ export interface MCQOption {
 export interface MCQQuestion {
   id: string;
   deckId?: string;
+  sourceDeckId?: string;
+  sourceDeckTitle?: string;
   clinicalVignette?: string; // Tình huống lâm sàng
   questionText: string;
   bloomLevel: BloomLevel;
@@ -42,6 +44,8 @@ export interface MCQQuestion {
 export interface FlashcardItem {
   id: string;
   deckId?: string;
+  sourceDeckId?: string;
+  sourceDeckTitle?: string;
   front: string; // Mặt trước (Câu hỏi/Triệu chứng)
   back: string; // Mặt sau (Cơ chế/Giải đáp)
   hint?: string; // Gợi ý
@@ -121,6 +125,14 @@ export interface BloomScoreMatrix {
   };
 }
 
+export interface DeckBreakdownItem {
+  deckId: string;
+  deckTitle: string;
+  correct: number;
+  total: number;
+  percentage: number;
+}
+
 export interface QuizResult {
   deckId: string;
   deckTitle: string;
@@ -131,6 +143,10 @@ export interface QuizResult {
   timeSpentSeconds: number;
   bloomMatrix: BloomScoreMatrix;
   userAnswers: { [questionIndex: number]: number };
+  isCombinedSession?: boolean;
+  sourceFolderId?: string;
+  sourceFolderName?: string;
+  deckBreakdown?: DeckBreakdownItem[];
 }
 
 export interface LeaderboardEntry {

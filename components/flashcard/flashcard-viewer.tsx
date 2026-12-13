@@ -157,6 +157,11 @@ export function FlashcardViewer({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {currentCard?.sourceDeckTitle && (
+            <span className="text-xs px-2.5 py-1 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-bold max-w-[230px] truncate">
+              📚 {currentCard.sourceDeckTitle}
+            </span>
+          )}
           {currentCard && <BloomBadge level={currentCard.bloomLevel} size="sm" />}
           {currentCard?.specialty && (
             <span className="text-xs px-2.5 py-1 rounded-full bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 font-semibold">
